@@ -62,6 +62,11 @@ compliance: a missed check a human can catch beats a fabricated "pass" a human t
 - Openings joined to their door/window **schedule** size by plan callout.
 - Openings grounded in real CAD geometry (snapped wall gaps, validated dimension lines).
 - **Cross-sheet linking** — an asset's callouts (`1/A3.0`) resolve to the detail/section that draws it, and dimensions are harvested back onto the asset.
+- **Every printed word linked** — tags to their schedule rows, notes to the elements
+  they govern, dimensions to what they measure, callouts to their details, code
+  citations to the clause — each link saying how it was established.
+- **Sources that disagree are caught** — when the schedule says 3'-0" but the plan is
+  dimensioned 2'-6", the door goes to review instead of passing on whichever won.
 - Says "I don't know" correctly — missing scale or a qualitative clause → `NEEDS_REVIEW`.
 
 **🟠 Returns NEEDS_REVIEW by design**
@@ -97,11 +102,30 @@ input never aborts a run:
    hierarchy preserved, embeddings in Neo4j
 ```
 
-Spatial ingestion turns a multi-sheet set into grounded `PhysicalAsset` nodes — and
-links each to the details and schedules that describe it; semantic ingestion turns a
+Spatial ingestion turns a multi-sheet set into grounded `PhysicalAsset` nodes and a
+**link graph** over every line of printed text — each tag, note, dimension, callout
+and code citation connected to what it is about; semantic ingestion turns a
 codebook into a `Regulation` clause tree; the pure-Python checker compares the two.
 Extracted constraints are cached as graph nodes — **the graph is the cache** — so
 re-verifying an unchanged codebook re-runs zero extractions.
+
+### The link graph, in the reviewer
+
+- **Text layer** — show the drawing's own text over the plan (linked text or all of
+  it), click any line to see what it is and what it connects to.
+- **Connections** — select a door and see where its width came from (the schedule
+  row, the dimension line, the label, the wall gap — and which one the checker used),
+  the notes that govern it, the spaces it joins, the details that draw it, and the
+  code clauses the drawings cite for it. Lines on the plan run from the door to each
+  piece of text, like a drafter's leaders.
+- **Search the whole set** — Ctrl/Cmd+K finds a tag, a room, a note or a clause by
+  its words or by what you mean, and jumps straight to it on the right sheet.
+- **Shareable views** — the URL holds the sheet and selection, so a link reopens
+  exactly what you were looking at.
+- **AI fills the long tail, under a gate** — in real mode a text model proposes links
+  for notes the rules couldn't place; a validator keeps only those the drawing
+  corroborates, and they are shown dashed with the model's reason. They never touch
+  a measurement or a verdict.
 
 **Full module-by-module tour — grounding rules, provenance tiers, the graph schema →
 [`ARCHITECTURE.md`](ARCHITECTURE.md).**
@@ -116,7 +140,9 @@ cp .env.example .env        # add your OPENAI_API_KEY (or Google / Anthropic —
 docker compose up --build
 ```
 
-Open http://localhost:3000, click **Load sample project**, then **Run verification**.
+Open http://localhost:3000, click **Load sample plan**, then **Run verification**.
+(**Load sample drawing set** seeds a four-sheet linked set — cover, plan, schedules,
+details — whose door D4 is scheduled at 3'-0" but drawn at 2'-6".)
 
 The bundled sample is a vector floor plan with three interior doors and a fire exit,
 checked against the bundled code excerpt (public-domain 2010 ADA text plus a short
@@ -171,6 +197,7 @@ cd backend && uv sync --extra docling
 | `PLANLINT_SEMANTIC_PARSER` | `auto` | `auto` \| `docling` \| `simple` \| `llm` |
 | `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` | `127.0.0.1:7687` / `neo4j` / … | Graph database |
 | `PLANLINT_OFFLINE_SAMPLE` | `0` | Deterministic offline mode (demo/dev only) |
+| `PLANLINT_AI_LINKING` | `1` | Let the text model propose validator-gated links for notes the rules couldn't place (real mode only) |
 
 Detection quality is bounded by the vision model: a stronger vision model reads
 hatched wall piers and garage doors more reliably than a lightweight one. Embeddings

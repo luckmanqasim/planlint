@@ -13,13 +13,14 @@ machinery.
 5. [Backend: API layer](#5-backend-api-layer)
 6. [Backend: the graph](#6-backend-the-graph)
 7. [Backend: spatial ingestion](#7-backend-spatial-ingestion)
-8. [Backend: semantic ingestion](#8-backend-semantic-ingestion)
-9. [Backend: verification](#9-backend-verification)
-10. [The deterministic seam in detail](#10-the-deterministic-seam-in-detail)
-11. [Frontend](#11-frontend)
-12. [Testing architecture](#12-testing-architecture)
-13. [Configuration & runtime](#13-configuration--runtime)
-14. [Where to extend](#14-where-to-extend)
+8. [Backend: the link graph](#8-backend-the-link-graph)
+9. [Backend: semantic ingestion](#9-backend-semantic-ingestion)
+10. [Backend: verification](#10-backend-verification)
+11. [The deterministic seam in detail](#11-the-deterministic-seam-in-detail)
+12. [Frontend](#12-frontend)
+13. [Testing architecture](#13-testing-architecture)
+14. [Configuration & runtime](#14-configuration--runtime)
+15. [Where to extend](#15-where-to-extend)
 
 ---
 
@@ -45,15 +46,23 @@ Next.js dual-pane reviewer. Everything crosses boundaries as Pydantic models
 vision/text models extract structure; the pure-Python checker
 (`verify/checker.py`) is the only thing that decides compliance.**
 
+Around that spine sits the **link graph** (§8): every line of printed text on every
+sheet is stored and connected — to the element it labels or measures, the schedule
+row or note that defines its tag, the sheet or detail it points to, the code clause
+it cites — each link typed and carrying how it was established. It is what the
+reviewer navigates, what steers clause retrieval, and where every measurement's
+evidence lives.
+
 ---
 
 ## 2. End-to-end lifecycle
 
 A single verification run, traced through the code:
 
-1. **Create/seed a project.** `POST /projects` or `POST /projects/sample`
-   (`api/routes.py`) copies the bundled `sample_floorplan.pdf` +
-   `ada_excerpt.pdf` into the data dir and registers two `Document` rows.
+1. **Create/seed a project.** `POST /projects` or `POST /projects/sample?variant=`
+   (`api/routes.py`) copies a bundled drawing (`door-audit` → `sample_floorplan.pdf`,
+   `drawing-set` → the four-sheet `sample_drawing_set.pdf`) + `ada_excerpt.pdf` into
+   the data dir and registers two `Document` rows.
 2. **Upload documents** (`POST /projects/{id}/documents?kind=floorplan|codebook`)
    — the PDF is stored under `data/{project}/` and a `Document` node is created.
    Files are never ingested on upload; ingestion is lazy, at verification time.
@@ -65,9 +74,13 @@ A single verification run, traced through the code:
      yields `RegulationClause`s; `embedder.embed` produces vectors;
      `repo.upsert_clauses` writes the clause tree + embeddings into Neo4j.
    - **floorplan** → `ingest_floorplan` (`ingest/spatial.py`) writes `Sheet` +
-     `PhysicalAsset` nodes.
-5. **`run_verification`** iterates every asset. For each: `hunt` (Code Hunter)
-   retrieves governing clauses → `_constraints_for` extracts/loads typed
+     `PhysicalAsset` nodes, then the document's link graph: every text line as an
+     `Annotation`, the schedule rows and notes as `Definition`s, and the link edges
+     between them and the assets (§8).
+5. **`run_verification`** first links every clause id the drawings cite to the
+   codebook (`repo.link_citations`), then iterates every asset. For each: `hunt`
+   (Code Hunter) retrieves governing clauses — the ones the drawing cites for this
+   asset first, then retrieval steered by its linked context → `_constraints_for` extracts/loads typed
    `Constraint`s (**graph is the cache**) → `check` (the checker) produces a
    `CheckResult` → `repo.write_verdict` MERGEs a verdict edge. Per-asset
    `try/except` isolation: one bad asset never kills the run.
@@ -102,6 +115,17 @@ backend/planlint/
     clause_tree.py    parsed content → RegulationClause hierarchy
     llm_parser.py     LLM-first per-page codebook transcription (text-layer verified)
     embeddings.py     local fastembed (bge-small, 384-dim)
+  link/           the link graph: every printed word connected (§8)
+    text_layer.py     every line of text on a page, with font size and block
+    roles.py          what each line IS (room name, tag, dimension, note, …)
+    citations.py      code clause ids and sheet numbers named in text
+    grid.py           the column grid and grid references ('B-C/1-2')
+    definitions.py    schedule rows, keynotes and general notes → Definition
+    linkers.py        deterministic linkers (containment, leaders, keys, topology…)
+    evidence.py       every candidate measurement, the chosen one marked
+    ai_linker.py      model-proposed links for the long tail, validator-gated
+    box_index.py      uniform-grid spatial index the linkers query
+    graph.py          DocumentLinks: accumulate a document's links, persist once
   verify/         the pipeline and the verdict authority
     pipeline.py       run_full / ingest_pending_documents / run_verification
     code_hunter.py    retrieve governing clauses (vector search + ancestry)
@@ -113,8 +137,8 @@ backend/planlint/
 
 frontend/src/
   app/            Next.js routes (home, project workspace)
-  components/     the two-pane reviewer + inspectors + overlays
-  lib/            HTTP client, types, verdict/asset presentation, run lifecycle
+  components/     the two-pane reviewer, inspectors, connections, command palette
+  lib/            HTTP client, types, verdict/asset/link presentation, jumps, URL state
 ```
 
 ---
@@ -156,6 +180,23 @@ retry, never a corrupt graph.
   properties.
 - **`RunEvent`** — `stage`, `message`, `progress`, `level`, `asset_id`. One SSE
   progress update.
+- **`Annotation`** — one line of printed text on a sheet: `text`, `bbox`, `role`
+  (`AnnotationRole`: title, sheet_number, title_block, scale, dimension, area, slope,
+  level, room_name, room_number, opening_tag, spec_tag, keynote_tag, callout,
+  grid_label, code_citation, note, schedule, legend, revision, other), the structured
+  reads parsed from it (`key`, `value`, `unit`, `citations`, `refs`), `source`
+  (text-layer / ocr) and `role_source` (rule / ai).
+- **`Definition`** — what a tag means, read from where the set prints it: a schedule
+  row (`door` / `window` / `room`, with its columns in `fields`), a `keynote`, or a
+  numbered `general_note` (with `applies_to`, its scope). Specs are stored with the
+  same label so a spec code resolves like any other tag.
+- **`Link`** — one typed, directed edge: `kind` (`LinkKind`: ANNOTATES, MEASURES,
+  KEYED_TO, DEFINED_BY, APPLIES_TO, REFERS_TO, CITES, CONNECTS, WITHIN, MENTIONS),
+  `method` (`LinkMethod`: containment, leader, proximity, key-match, dimension-line,
+  scope, geometry, registry, ai), `confidence`, `rationale`.
+- **`MeasurementEvidence`** — one candidate value for one asset parameter: `value`,
+  `source`, `confidence`, `grounded`, `chosen`, and the node it came from
+  (`annotation_id` / `definition_id` / `detail_id`). Stored on the asset.
 - **`RunSummary`** — `run_id`, `counts` (per verdict), `errors`.
 
 Canonical units: lengths compare in **inches**, areas in **square metres**
@@ -181,7 +222,7 @@ data dir.
 |---|---|
 | `GET /projects` | list projects + document counts |
 | `POST /projects` | create empty project |
-| `POST /projects/sample` | seed the bundled ADA door-clearance sample |
+| `POST /projects/sample?variant=` | seed a bundled sample: `door-audit` (one plan) or `drawing-set` (four linked sheets) |
 | `DELETE /projects/{id}` | cascade-delete graph, evict runs, remove files |
 | `POST /projects/{id}/documents?kind=` | upload a floorplan/codebook PDF |
 | `DELETE /documents/{id}` | delete one document (cascades) |
@@ -190,6 +231,10 @@ data dir.
 | `GET /projects/{id}/results?run_id=` | sheets/assets/clauses/verdicts for a run |
 | `GET /documents/{id}/pdf` | serve original PDF for the viewer |
 | `PATCH /documents/{id}/scale` | set a manual drawing scale (overrides detection) |
+| `GET /sheets/{id}/annotations` | the sheet's text layer, each annotation with its links in and out |
+| `GET /assets/{id}/context` | an asset's evidence (resolved to source nodes), links, detail chain, sheet references, cited clauses, and the parameters whose strong sources disagree |
+| `GET /annotations/{id}` | one annotation with its resolved links |
+| `GET /projects/{id}/search?q=&limit=` | hybrid keyword + semantic search over assets, text, definitions, sheets and clauses |
 
 ### `api/runs.py` — `RunManager`
 Holds in-memory run state with a cap + TTL eviction. Each run buffers its
@@ -217,7 +262,17 @@ else in the codebase talks to Neo4j.
 (:PhysicalAsset)-[:REFERENCES {kind, detail_num}]->(:Sheet)            // plan callout → target sheet
 (:Sheet)-[:HAS_DETAIL]->(:Detail)<-[:DETAILED_BY]-(:PhysicalAsset)     // the specific referenced detail
 (:Document)-[:HAS_SPEC]->(:Spec)<-[:SPECIFIED_BY]-(:PhysicalAsset)     // fixture/finish specs
+(:Sheet)-[:HAS_ANNOTATION]->(:Annotation)                              // every printed text line
+(:Document)-[:HAS_DEFINITION]->(:Definition)                           // schedule rows, keynotes, notes
+(a)-[:ANNOTATES|MEASURES|KEYED_TO|DEFINED_BY|APPLIES_TO|REFERS_TO|
+     CITES|CONNECTS|WITHIN|MENTIONS {method, confidence, rationale}]->(b) // the link graph (§8)
 ```
+
+Vector indexes cover clause, definition and annotation embeddings (annotations are
+embedded only where they carry words worth searching: notes, titles, room names,
+legends, citations, revisions); a
+full-text index (`planlint_text`) covers text, keys, labels, titles, sheet numbers
+and clause ids across five labels.
 
 **Method groups**
 - Projects/documents: `create_project`, `get_project`, `delete_project`,
@@ -234,7 +289,23 @@ else in the codebase talks to Neo4j.
   (walk `PARENT_OF` up).
 - Constraints (**the cache**): `get_constraints`, `save_constraints`,
   `mark_constraints_extracted`, `constraints_extracted`.
-- Verdicts/results: `write_verdict`, `latest_run_id`, `results_payload`.
+- Verdicts/results: `write_verdict`, `latest_run_id`, `results_payload` (each
+  asset also carries `grid_ref`, `link_count` and its `evidence`; annotations stay
+  out of the results payload).
+- Link graph: `save_annotations`, `save_definitions`, `save_links` (MERGE per
+  kind × source label × target label, each from a closed set), `link_citations`
+  (`CITES` by exact clause id), and the readers `get_sheet_annotations`,
+  `annotation_context`, `asset_context`, `asset_search_context`, `clauses_by_ids`.
+- Search: `search` fuses the full-text index with project-scoped vector similarity
+  by reciprocal-rank fusion (`fuse_ranked`, k = 60).
+- Deletes run per label in batched transactions (`CALL (n) { DETACH DELETE n } IN
+  TRANSACTIONS`), so a project with tens of thousands of annotations deletes without
+  one giant cartesian match.
+
+**Vector ranking is project-scoped and exact.** `vector_search` and `search` rank
+only the project's own nodes by `vector.similarity.cosine` rather than taking a
+global approximate top-k and filtering it — another project's identical clauses would
+otherwise crowd this project's out of the candidate list.
 
 **Two design properties to keep:**
 - **Idempotent runs.** `write_verdict` MERGEs on `(asset, regulation, run_id)`, so
@@ -263,7 +334,7 @@ the largest and most heuristic subsystem — and where the honest limitations li
    plan), elevations/sections run the vertical-dimension detector, and skip-types
    (foundation, roof, RCP/electrical, detail, cover) are recorded but not linted.
 3. **Per detected entity** (vector path): snap the box to geometry, then resolve
-   its measurements by a strict **precedence** (see §10), attach `source` +
+   its measurements by a strict **precedence** (see §11), attach `source` +
    `confidence`, and keep the asset only if it carries something checkable. Plan
    reference callouts and fixture/finish codes are detected here and bound to the
    nearest asset.
@@ -375,7 +446,115 @@ Read the set as a connected whole rather than one page in isolation:
 
 ---
 
-## 8. Backend: semantic ingestion
+## 8. Backend: the link graph
+
+An engineer reading a drawing set never reads a door in isolation: its tag keys a
+schedule row, a general note scopes "all doors", a leader ties a note to it, a
+dimension line measures it, a callout sends you to the detail that draws it, and a
+note cites the code section that governs it. The link graph stores all of that.
+**Every line of printed text on every sheet becomes an `Annotation`, and every link
+between text, elements, definitions, sheets, details and clauses is a typed edge
+carrying the method that established it, a confidence and a one-line rationale.**
+
+The graph feeds three consumers, none of which is allowed to turn a link into a
+verdict:
+- **the reviewer** — the canvas text layer, the Connections panel, search and jumps;
+- **clause retrieval** — clauses the drawing cites for an asset are retrieved first,
+  and the asset's linked context steers the rest (§10, `code_hunter`);
+- **the checker** — every candidate value for a measurement is kept as evidence,
+  and strong sources that disagree send the asset to review (§11).
+
+### Nodes and edges
+
+| Edge | From → to | Meaning |
+|---|---|---|
+| `ANNOTATES` | Annotation → PhysicalAsset | text that labels or describes the element |
+| `MEASURES` | Annotation → PhysicalAsset | a dimension/area/slope that grounds one of its measurements |
+| `KEYED_TO` | Annotation → Definition | a tag → the schedule row, keynote or spec it keys |
+| `DEFINED_BY` | PhysicalAsset → Definition | the element's own definition, via its tag |
+| `APPLIES_TO` | Definition → PhysicalAsset | a general note or keynote → the elements it governs |
+| `REFERS_TO` | Annotation → Sheet / Detail | a callout or sheet mention → its target |
+| `CITES` | Annotation / Definition → Regulation | a clause id printed in the text (exact match) |
+| `CONNECTS` | PhysicalAsset → PhysicalAsset | an opening → a space it opens into |
+| `WITHIN` | PhysicalAsset → PhysicalAsset | an element → the space that contains it |
+| `MENTIONS` | Annotation → PhysicalAsset / Definition | text that names an element or definition outright |
+
+Both `LinkKind` and the node labels a link may join are closed sets, so they are the
+only values ever interpolated into Cypher.
+
+### How it is built (`link/*`, wired in `ingest/spatial.py`)
+
+Per page, during spatial ingestion (`DocumentLinks.add_page` receives a
+`PageArtifacts`: text runs, assets with finalized evidence, primitives):
+1. **Text runs** (`text_layer.extract_text_runs`) — every line with its font size
+   and block; offline and scanned pages fall back to labels/OCR (`runs_from_labels`).
+2. **Roles** (`roles.build_annotations`) — what each line is, from the sheet type,
+   font tier, the schedule/spec/keynote vocabularies, the grid and the spaces it
+   sits in. Values are parsed only from the text itself (`key`, `value`, `unit`,
+   `citations`, `refs`); a role the rules can't decide stays `other`.
+3. **Grid** (`grid.detect_grid`) — grid bubbles and their lines; each asset gets a
+   `grid_ref` (`B-C/1-2`).
+4. **Definitions** (`definitions.parse_schedule_definitions`,
+   `parse_note_definitions`) — schedule rows keyed by their first column (tables
+   bounded by neighbouring titles), keynotes and numbered general notes with their
+   scope (`note_scope`: "ALL DOORS" → doors).
+5. **Linkers** (`link/linkers.py`, run by `add_page`) — containment and proximity
+   (`link_identity`), tag keys (`link_tags`), drawn leaders traced to the element
+   they touch (`leader_tips`, `link_leaders`), callouts and sheet mentions against
+   the sheet registry (`link_references`, `link_mentions`), plan topology — which
+   spaces an opening joins and which space holds an element (`link_topology`).
+
+Per document, once every node exists (`DocumentLinks.finish` / `persist`): general
+notes apply to every element of their scope across all sheets; callouts link to the
+details the cross-sheet resolver localized (`add_details`); the AI linker reads what
+the rules left unlinked (`ai_link`); prose annotations and definitions are embedded
+for search; everything is persisted and deduplicated (`dedupe_links` keeps the most
+confident link per source, target and kind).
+
+### Method → confidence
+
+| `method` | confidence | established by |
+|---|---|---|
+| `key-match`, `dimension-line` | 0.95 | the same mark/key printed in both places; a dimension bound to its line |
+| `containment`, `leader`, `registry` | 0.90 | printed inside the element; a drawn leader; the sheet index |
+| `geometry` | 0.85 | plan topology (wall gaps, containment of elements in spaces) |
+| `proximity`, `scope` | 0.80 | printed beside it; a general note's stated scope |
+| `ai` | 0.70 | proposed by the text model and accepted by the validator |
+| mentions | 0.70 | text that names an element outright |
+
+### The AI linker (`link/ai_linker.py`, real mode only)
+
+Rules place most text. What is left is prose an engineer connects by reading the
+sheet ("TEMPERED GLAZING", "PROVIDE BLOCKING FOR GRAB BARS"). One text-model call
+per plan sheet proposes `ANNOTATES` / `MENTIONS` links (and may re-label text the
+rules left as `other`, never into a role the rules own). The output validator
+accepts a proposal only with the corroboration a person would cite — the note sits
+near the element, names it (a whole token shared with its label or key), or a drawn
+leader joins them — and bounces the rest with `ModelRetry`. Accepted links are
+`method=ai` at 0.7, shown dashed with their rationale, and feed search, the
+Connections panel and retrieval — **never a measurement, never a verdict**.
+`PLANLINT_AI_LINKING=0` turns it off.
+
+### Search (`repository.search`)
+
+A full-text query (each word escaped, plain words prefix-matched, the whole phrase
+boosted) and a project-scoped vector query over annotation, definition and clause
+embeddings, fused by reciprocal rank (k = 60). An exact mark ("D3") and a paraphrase
+("fire rated doors") both land; each hit says whether it matched by keyword, by
+meaning, or both.
+
+### Invariants
+- A link never carries a number into the checker: measurements come only from the
+  grounded precedence (§11), and `MeasurementEvidence` records where each came from.
+- A citation links only to a clause with exactly that id in the project's codebooks;
+  a citation to a code that isn't loaded links to nothing, and the reviewer is told.
+- Re-ingesting a document (after a manual scale) first clears its sheets, assets
+  (with their verdict edges), annotations, details and definitions, so the link graph
+  is rebuilt clean rather than duplicated.
+
+---
+
+## 9. Backend: semantic ingestion
 
 Turns a codebook PDF into a `RegulationClause` hierarchy.
 
@@ -407,7 +586,7 @@ Local `fastembed` ONNX **bge-small** (384-dim). No API key, no cost, determinist
 
 ---
 
-## 9. Backend: verification
+## 10. Backend: verification
 
 ### `verify/pipeline.py`
 - `run_full` — the API entry point: ingest anything pending, then verify, emitting
@@ -426,10 +605,14 @@ Local `fastembed` ONNX **bge-small** (384-dim). No API key, no cost, determinist
   else extract (real or offline stand-in) → `save_constraints` + `mark_constraints_extracted`.
 
 ### `verify/code_hunter.py`
-`hunt(asset, project_id, repo, embedder, k)` — deterministic retrieval: embed the
-asset's type/measurements as a query, `vector_search` over clause embeddings, and
-expand each hit with its **full ancestral chain** (`ancestors`) so the extractor
-sees a clause in the context of its Chapter/Section. No LLM here.
+`hunt(asset, project_id, repo, embedder, k, context)` — deterministic retrieval.
+Clauses the drawing explicitly cites for the asset (`CITES` from its text, notes and
+schedule row, via `asset_search_context`) come first at score 1.0; then the asset's
+type, measurements and linked context (the spaces it serves, its schedule row, the
+notes that govern it — never its own label or a dimension) are embedded as the query
+for project-scoped `vector_search`. Each hit is expanded with its **full ancestral
+chain** (`ancestors`) so the extractor sees a clause in the context of its
+Chapter/Section. No LLM here.
 
 ### `verify/rule_extractor.py`
 `extract_constraints(clause, ancestors, text_model)` — **the one place an LLM
@@ -456,7 +639,7 @@ arithmetic or renders judgment here.
 
 ---
 
-## 10. The deterministic seam in detail
+## 11. The deterministic seam in detail
 
 This is the part to protect. Two things make a PlanLint verdict trustworthy:
 **(a)** every measurement is grounded before it can be checked, and **(b)** the
@@ -487,6 +670,19 @@ takes a clear width from the longest-segment heuristic (that's opening-only).
 | `raster-snapped` | 0.80 | box snapped to pixel wall-mask |
 | `vlm-only` | 0.60 | model box, unconfirmed by geometry |
 
+### Measurement evidence and the cross-source rule
+The precedence picks one value, but the values it passed over are evidence too.
+`link/evidence.py` records **every candidate** for every parameter
+(`MeasurementEvidence`: value, source, confidence, grounded, the node it came from)
+and marks the chosen one. The checker then refuses a clean verdict when the drawing
+disagrees with itself: if any **grounded** rival with confidence **≥ 0.85**
+(`CROSS_CHECK_MIN_CONFIDENCE`) would flip the verdict, the result is `NEEDS_REVIEW`
+("Sources disagree on clear width: schedule 36 in (complies) vs label 30 in
+(violates) — resolve the drawing before relying on this check"). Rivals that agree
+on the verdict, or heuristic sources (segment length, 0.6), never block it. The
+sample drawing set's door D4 exercises this: scheduled at 3'-0", drawn and
+dimensioned at 2'-6".
+
 ### Grounding validations (the "earn the right to be checked" gates)
 - Dimension text trusted only if it matches its line length × scale.
 - Transcribed codebook dimensions cross-checked against the page text layer.
@@ -495,26 +691,42 @@ takes a clear width from the longest-segment heuristic (that's opening-only).
 
 ---
 
-## 11. Frontend
+## 12. Frontend
 
 Next.js App Router; Tailwind theme tokens (dark-only); optimistic mutations
 reconciled on failure; effect cleanup mandatory.
 
 **Routes**
-- `app/page.tsx` — home: create/load projects, manage the list, seed the sample.
+- `app/page.tsx` — home: create/load projects, manage the list, seed either sample.
 - `app/project/[id]/page.tsx` — the workspace: uploads, run controls, and the
-  two-pane review layout.
+  two-pane review layout. Owns the selection (an asset or a piece of text, never
+  both), the one jump rule every link follows (`lib/navigate.ts`), and the URL state
+  (`?sheet=&asset=&ann=`, restored on load).
 
 **Components**
 - `PlanViewer.tsx` — **left pane**: renders a sheet's PDF page (pdf.js) and
   overlays asset boxes colored by worst verdict; selecting one spotlights it (the
-  rest dim, the selection glows) and centers it in view.
+  rest dim, the selection glows) and centers it in view. A three-state text layer
+  (off / linked / all) outlines the sheet's text in role colors; clicking text selects
+  it. The selection draws leader-style connectors to everything it links to on the
+  sheet (dashed for AI links). A jump zooms until the target is readable, centres it
+  and pulses it once.
 - `CodePane.tsx` — **right pane**: the codebook clause tree annotated with
   verdicts. Selecting an asset spotlights its governing clauses (the rest fade),
   and each clause lists every asset it governs as clickable chips — the reverse of
   the inspector's cross-reference.
 - `AssetInspector.tsx` — the selected asset's detail card (what it is, how it was
   measured, its governing clauses), a distinct accent card pinned atop the right pane.
+- `ConnectionsPanel.tsx` — under the inspector: where each number came from (the
+  value used and every rival, with a banner when strong sources disagree), the
+  schedule row that defines the asset, the notes that govern it, its text, spaces,
+  detail chain, references and cited clauses, then AI suggestions with their reasons.
+  `LinkRow.tsx` renders one link (and grouped lists of them).
+- `AnnotationInspector.tsx` — the selected text: its role, what it reads as, how it
+  was read, and everything it links to; cited clauses no codebook answers are listed.
+- `SheetTextIndex.tsx` — the Text tab: the sheet's text grouped by role, filterable.
+- `CommandPalette.tsx` — Ctrl/Cmd+K search over the whole set (debounced, abortable,
+  grouped, keyboard-driven); Enter jumps.
 - `AssetIndex.tsx` — browse every asset on the sheet, grouped worst-verdict-first.
 - `CanvasLegend.tsx` — the overlay key that is also a verdict filter.
 - `CodebookModal.tsx` — renders one codebook PDF page ("view in codebook"), with
@@ -531,12 +743,22 @@ reconciled on failure; effect cleanup mandatory.
 - `assets.ts` — single source of truth for how an asset presents (label, type
   code, the one measurement worth showing, `sourceQuality`).
 - `verdicts.ts` — single source of truth for verdict glyph/word/color.
+- `links.ts` — single source of truth for how the link graph presents: role and
+  node-kind labels, link phrases read from the selected side, method labels, color
+  families (theme tokens `--color-link`, `--color-measure`, accent, ink-dim), the
+  Connections grouping, evidence grouping.
+- `connections.ts` — connectors for the current sheet, text links grouped by phrase,
+  text grouped by role, parsed values formatted in their unit.
+- `navigate.ts` — `planJump`: where a jump to any node lands (sheet, selection,
+  focus box, or the clause pane).
+- `overlay.ts` — text-layer filtering, hit-testing, connector endpoints, jump zoom.
+- `palette.ts` / `deeplink.ts` — palette ordering and keyboard stepping; URL state.
 - `useVerificationRun.ts` — owns a run's lifecycle: start → SSE events →
   done/error; drives `RunProgress` and triggers a results refetch.
 
 ---
 
-## 12. Testing architecture
+## 13. Testing architecture
 
 **No test hits an LLM or a live database by default.**
 - Agent tests use Pydantic AI `TestModel`/`FunctionModel` — zero API calls.
@@ -556,7 +778,7 @@ demo/E2E mode and the CI determinism guarantee.
 
 ---
 
-## 13. Configuration & runtime
+## 14. Configuration & runtime
 
 `config.py` centralizes every knob (`settings`): model strings, Neo4j connection,
 data/samples dirs, parser mode, `planlint_offline_sample`, Docling chunk size.
@@ -576,7 +798,7 @@ data/samples dirs, parser mode, `planlint_offline_sample`, Docling chunk size.
 
 ---
 
-## 14. Where to extend
+## 15. Where to extend
 
 - **A new asset type** → add to `AssetType`, teach the VLM prompt (`vlm.py`) to
   classify it, add any measurement to `Parameter`, and (if geometric) a grounding
@@ -586,10 +808,14 @@ data/samples dirs, parser mode, `planlint_offline_sample`, Docling chunk size.
   ingestion with a real provenance, and (if it needs special comparison, like area
   or slope) a `_check_*` branch in `checker.py`.
 - **A new grounding source for a measurement** → add it to the precedence chain in
-  `spatial.py` (§10) with an explicit `source`/confidence; never let a model number
+  `spatial.py` (§11) with an explicit `source`/confidence; never let a model number
   bypass grounding.
 - **A new codebook format** → most likely a new parser path feeding the one
   `build_clause_tree_from_structure`; wire it through `resolve_parser_mode`.
+- **A new kind of link** → a linker in `link/linkers.py` (or a document-level pass
+  in `link/graph.py`) that emits `Link`s with an honest `LinkMethod`; a new
+  relationship needs a `LinkKind` member (the closed set Cypher may interpolate) and a
+  phrase in the frontend's `lib/links.ts`.
 - **A new API capability** → a thin handler in `routes.py` + a repository method in
   `repository.py` (all Cypher stays there). Keep boundaries as `models.py` types.
 
