@@ -13,6 +13,8 @@ from planlint.graph.repository import GraphRepository
 from planlint.models import (
     AssetType,
     CheckResult,
+    Detail,
+    DetailLink,
     Parameter,
     PhysicalAsset,
     RegulationClause,
@@ -172,6 +174,59 @@ async def test_delete_codebook_document_removes_clauses_and_verdict_edges(repo, 
     assert payload["clauses"] == []
     assert payload["sheets"][0]["assets"][0]["verdicts"] == []
     assert await repo.delete_document(seeded["doc_code"]) is None
+
+
+async def _plan_sheet(repo: GraphRepository, doc_plan: str, number: str) -> str:
+    rows = await repo._run(
+        "MATCH (:Document {id: $d})-[:HAS_SHEET]->(s:Sheet) "
+        "SET s.sheet_number = $n RETURN s.id AS id",
+        d=doc_plan,
+        n=number,
+    )
+    return rows[0]["id"]
+
+
+async def test_detail_links_carry_depth_and_chain(repo, project_id):
+    seeded = await seed_project(repo, project_id)
+    await _plan_sheet(repo, seeded["doc_plan"], "A8.1")
+    parent = Detail(sheet_number="A8.1", number="1", bbox=(0, 0, 10, 10))
+    child = Detail(
+        sheet_number="A8.1", number="2", bbox=(20, 0, 30, 10),
+        parent_sheet="A8.1", parent_number="1",
+    )
+    aid = seeded["asset"].id
+    await repo.save_details(
+        seeded["doc_plan"],
+        [parent, child],
+        [
+            DetailLink(asset_id=aid, sheet_number="A8.1", number="1", depth=0, kind="section"),
+            DetailLink(asset_id=aid, sheet_number="A8.1", number="2", depth=1, kind="detail"),
+        ],
+    )
+    payload = await repo.results_payload(project_id)
+    details = payload["sheets"][0]["assets"][0]["details"]
+    assert sorted((d["number"], d["depth"], d["kind"]) for d in details) == [
+        ("1", 0, "section"), ("2", 1, "detail"),
+    ]
+    chain = await repo._run(
+        "MATCH (:Detail {id: $p})-[:SEE_ALSO]->(c:Detail) RETURN c.number AS n", p=parent.id
+    )
+    assert [r["n"] for r in chain] == ["2"]
+
+
+async def test_manual_scale_reingest_leaves_no_orphans(repo, project_id):
+    seeded = await seed_project(repo, project_id)
+    await _plan_sheet(repo, seeded["doc_plan"], "A8.1")
+    await repo.save_details(
+        seeded["doc_plan"],
+        [Detail(sheet_number="A8.1", number="2", bbox=(0, 0, 10, 10))],
+        [DetailLink(asset_id=seeded["asset"].id, sheet_number="A8.1", number="2", depth=0, kind="detail")],
+    )
+    await repo.set_document_manual_scale(seeded["doc_plan"], '1/4" = 1\'-0"')
+    rows = await repo._run(
+        "MATCH (n:Detail {document_id: $d}) RETURN count(n) AS c", d=seeded["doc_plan"]
+    )
+    assert rows[0]["c"] == 0
 
 
 async def test_results_payload_shape(repo, project_id):

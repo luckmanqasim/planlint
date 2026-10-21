@@ -3,13 +3,17 @@
 Given a crop of a single detail region and the parameters an asset needs, the VLM
 cites each dimension VERBATIM — including one drawn spatially between geometry (a
 tread dimension between two stair lines) that OCR/text-grid can't attribute. It
-stays honest by the same seam as ingest/elevation.py: a cited value is accepted only
-when it appears in the page's text layer AND parses into the parameter's plausible
-range. The model supplies the spatial association; the text layer proves the number
-is printed. It never estimates.
+stays honest by the same seam as ingest/elevation.py, scoped tighter: a cited value
+is accepted only when it is printed INSIDE THAT DETAIL'S REGION (the words whose
+centre lies in it — a number printed in a neighbouring detail on the same sheet
+proves nothing about this one) AND parses into the parameter's plausible range. The
+model supplies the spatial association; the region's text proves the number is
+printed there. It never estimates.
 """
 
 from __future__ import annotations
+
+import asyncio
 
 import pymupdf
 from pydantic import BaseModel, Field
@@ -37,7 +41,26 @@ class RegionDims(BaseModel):
     measurements: dict[str, str] = Field(default_factory=dict)
 
 
-def build_region_agent(model, wanted_labels: list[str], label_to_param: dict, text_layer: str) -> Agent:
+def region_text(page, region: BBox) -> str:
+    """The words printed inside one detail's region — the only text a dimension
+    cited for that detail may be grounded against. Sync (PyMuPDF); offload it."""
+    x0, y0, x1, y1 = region
+    return " ".join(
+        w[4]
+        for w in page.get_text("words")
+        if x0 <= (w[0] + w[2]) / 2 <= x1 and y0 <= (w[1] + w[3]) / 2 <= y1
+    )
+
+
+def _render_region(page, region: BBox) -> bytes:
+    return page.get_pixmap(
+        matrix=pymupdf.Matrix(RENDER_ZOOM, RENDER_ZOOM), clip=pymupdf.Rect(region)
+    ).tobytes("png")
+
+
+def build_region_agent(model, wanted_labels: list[str], label_to_param: dict) -> Agent:
+    """Region agent; deps carry the region's own printed text so the validator can
+    reject any cited dimension this detail does not actually print."""
     listing = ", ".join(wanted_labels)
     instructions = (
         "You are shown a crop of ONE architectural detail (a section, elevation, or "
@@ -68,8 +91,8 @@ def build_region_agent(model, wanted_labels: list[str], label_to_param: dict, te
                 continue  # a quantity we didn't ask for — ignored, not an error
             if _normalize(text) and _normalize(text) not in layer:
                 problems.append(
-                    f"{name}={text!r} is not printed on the page — cite only "
-                    "dimensions the drawing actually shows"
+                    f"{name}={text!r} is not printed in this detail — cite only "
+                    "dimensions drawn inside it"
                 )
                 continue
             value = parse_inches(text)
@@ -84,32 +107,32 @@ def build_region_agent(model, wanted_labels: list[str], label_to_param: dict, te
 
 
 async def read_region(
-    page, region: BBox, want: set[Parameter], text_layer: str, model
+    page, region: BBox, want: set[Parameter], model
 ) -> dict[Parameter, float]:
     """Grounded measurements read from a single detail's region. A value is returned
-    only when the VLM cited it, it appears in the text layer, and it parses into the
-    parameter's plausible range — otherwise omitted (→ NEEDS_REVIEW), never guessed."""
+    only when the VLM cited it, it is printed inside the region, and it parses into
+    the parameter's plausible range — otherwise omitted (→ NEEDS_REVIEW), never
+    guessed."""
     wanted = [(_PARAM_INFO[p][0], p) for p in want if p in _PARAM_INFO]
     if not wanted:
         return {}
     label_to_param = {label: param for label, param in wanted}
-    pix = page.get_pixmap(
-        matrix=pymupdf.Matrix(RENDER_ZOOM, RENDER_ZOOM), clip=pymupdf.Rect(region)
-    )
-    agent = build_region_agent(model, [label for label, _ in wanted], label_to_param, text_layer)
+    text = await asyncio.to_thread(region_text, page, region)
+    png = await asyncio.to_thread(_render_region, page, region)
+    agent = build_region_agent(model, [label for label, _ in wanted], label_to_param)
     result = await agent.run(
         [
             "Read the printed dimensions in this detail.",
-            BinaryContent(data=pix.tobytes("png"), media_type="image/png"),
+            BinaryContent(data=png, media_type="image/png"),
         ],
-        deps=text_layer,
+        deps=text,
     )
     out: dict[Parameter, float] = {}
-    for name, text in result.output.measurements.items():
+    for name, cited in result.output.measurements.items():
         param = label_to_param.get(name)
         if param is None:
             continue
-        value = parse_inches(text)
+        value = parse_inches(cited)
         lo, hi = _PARAM_INFO[param][1]
         if value is not None and lo <= value <= hi:
             out[param] = round(value, 2)

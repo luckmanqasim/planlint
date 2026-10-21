@@ -1,29 +1,73 @@
-"""Transitive reference resolver: follow a callout chain and harvest each node.
+"""Transitive reference resolver: follow callout chains across the set and harvest
+each detail they reach.
 
 An asset's plan callout (`1/A3.2`) points at a detail whose region itself references
 further details ("PLAN 3/A1.7, ELEVATION 6/A4.1, SECTION 5/A4.0"), where the actual
-dimension may live. This does a bounded BFS over that chain: at each detail it reads
-the region's grounded dimensions (`region_reader`) for the origin asset and discovers
-nested callouts (`detect_text_references`) to follow. Dedup-guarded per (asset, sheet,
-detail) with a hard node cap; per-sheet detail detection and per-(sheet, detail, type)
-region reads are cached so the VLM isn't re-run. Real-mode only.
+dimension may live. That chain is a property of the drawing set, not of any one asset,
+so it is resolved ONCE per document: a bounded BFS over unique (sheet, number) detail
+nodes from every seed — each localized by the VLM, then scanned (deterministically)
+for the nested callouts its region prints. Each asset then walks that graph in memory
+to find the details it reaches and at what depth. Capping unique nodes, not
+per-asset visits, means thirty doors sharing one jamb detail all reach it.
+
+Harvest is layered by grounding strength: the deterministic region harvest (the
+dimension grid inside the detail — value ≈ line length × scale) first, and the VLM
+spatial reader (its cited text verified inside the region) only for what geometry
+could not ground. Every harvested value becomes evidence; a value *fills* an asset
+only where it has no measurement yet. Reads are cached per (detail, asset type), so a
+shared detail is read once. Real-mode only.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
+from dataclasses import dataclass, field
 
 import pymupdf
 
 from planlint.ingest import vector_geometry as geometry
 from planlint.ingest.details import detect_details, region_notes
+from planlint.ingest.harvest import harvest_measurements
 from planlint.ingest.references import detect_text_references
 from planlint.ingest.region_reader import read_region
 from planlint.ingest.vlm import RENDER_ZOOM
-from planlint.models import AssetType, Detail, Parameter, PhysicalAsset
+from planlint.models import (
+    AssetType,
+    Detail,
+    DetailLink,
+    MeasurementEvidence,
+    Parameter,
+    PhysicalAsset,
+)
 
-MAX_NODES = 12  # hard cap on details resolved per document (cost guard)
-MAX_DEPTH = 4   # hops from the plan callout
+MAX_DETAILS = 24  # unique detail nodes resolved per document (VLM cost guard)
+MAX_DEPTH = 4     # hops from a plan callout
+
+# Evidence confidence by how the value was grounded inside the detail.
+_CONFIDENCE = {"detail-grid": 0.9, "detail-vlm": 0.85}
+
+_Key = tuple[str, str]  # (sheet_number, detail number)
+
+
+@dataclass
+class ChainResult:
+    """What the chain contributes: the unique detail nodes, each asset's hops to
+    them, the measurements to fill (only where the asset has none), and every
+    harvested value as evidence."""
+
+    details: list[Detail] = field(default_factory=list)
+    links: list[DetailLink] = field(default_factory=list)
+    fills: dict[str, dict[Parameter, float]] = field(default_factory=dict)
+    evidence: dict[str, list[MeasurementEvidence]] = field(default_factory=dict)
+
+
+def _sheet_snapshot(page) -> tuple[list, bytes]:
+    """The sync share of reading one sheet — its text labels and a render — bundled
+    into one thread hop."""
+    _primitives, labels = geometry.extract_primitives(page)
+    png = page.get_pixmap(matrix=pymupdf.Matrix(RENDER_ZOOM, RENDER_ZOOM)).tobytes("png")
+    return labels, png
 
 
 async def resolve_reference_chain(
@@ -33,86 +77,136 @@ async def resolve_reference_chain(
     registry: dict[str, str],
     seeds: list[tuple[PhysicalAsset, str, str, str]],  # (asset, sheet, detail_num, kind)
     harvest_params: dict[AssetType, set[Parameter]],
-    max_nodes: int = MAX_NODES,
+    *,
+    max_details: int = MAX_DETAILS,
     max_depth: int = MAX_DEPTH,
-) -> tuple[list[Detail], dict[str, dict[Parameter, float]]]:
-    """Returns (details, asset_fills). `details` are the resolved chain nodes (with
-    grounded region measurements); `asset_fills[asset_id]` are the missing params to
-    write onto that asset. Nothing is guessed — a value must survive `read_region`'s
-    text-layer + range grounding to appear."""
-    details: list[Detail] = []
-    asset_fills: dict[str, dict[Parameter, float]] = {}
-    visited: set[tuple[str, str, str]] = set()  # (asset_id, sheet, detail_num)
-    sheet_cache: dict[str, tuple] = {}  # sheet -> (vdetails, labels, text, page)
-    read_cache: dict[tuple[str, str, str], dict[Parameter, float]] = {}
+) -> ChainResult:
+    """Resolve the document's detail graph from `seeds`, then derive each seeded
+    asset's reach, fills and evidence. Nothing is guessed — a value must survive
+    the region harvest's geometry check or `read_region`'s in-region text check."""
+    result = ChainResult()
+    sheet_cache: dict[str, tuple[list, list]] = {}  # sheet → (vlm details, labels)
 
-    async def sheet_ctx(sheet_number: str):
+    async def sheet_context(sheet_number: str) -> tuple[list, list]:
         if sheet_number not in sheet_cache:
             page = doc[page_of_number[sheet_number]]
-            _prims, labels = geometry.extract_primitives(page)
-            text = page.get_text()
-            png = page.get_pixmap(matrix=pymupdf.Matrix(RENDER_ZOOM, RENDER_ZOOM)).tobytes("png")
+            labels, png = await asyncio.to_thread(_sheet_snapshot, page)
             try:
                 vdetails = await detect_details(png, model)
-            except Exception:
+            except Exception:  # a sheet the VLM can't read contributes nothing
                 vdetails = []
-            sheet_cache[sheet_number] = (vdetails, labels, text, page)
+            sheet_cache[sheet_number] = (vdetails, labels)
         return sheet_cache[sheet_number]
 
-    queue: deque = deque((a, s, d, k, 0, None, None) for (a, s, d, k) in seeds)
-    while queue and len(details) < max_nodes:
-        asset, sheet, detail_num, kind, depth, parent_sheet, parent_number = queue.popleft()
-        if depth > max_depth or sheet not in page_of_number:
+    # 1. The detail graph, once per document.
+    nodes: dict[_Key, Detail] = {}
+    children: dict[_Key, list[_Key]] = {}
+    dead: set[_Key] = set()  # not on a known sheet, or not localized there
+    queue: deque[tuple[_Key, str, int, _Key | None]] = deque()
+    for _asset, sheet, number, kind in seeds:
+        queue.append(((sheet, number.strip()), kind, 0, None))
+    while queue and len(nodes) < max_details:
+        key, kind, depth, parent = queue.popleft()
+        if key in nodes or key in dead:
             continue
-        key = (asset.id, sheet, detail_num)
-        if key in visited:
+        sheet, number = key
+        if sheet not in page_of_number:
+            dead.add(key)
             continue
-        visited.add(key)
+        vdetails, labels = await sheet_context(sheet)
+        located = next((c for c in vdetails if c.number.strip() == number), None)
+        if located is None:
+            dead.add(key)
+            continue
+        region = tuple(located.box)
+        nodes[key] = Detail(
+            sheet_number=sheet,
+            number=number,
+            title=located.title,
+            bbox=region,
+            kind=kind,
+            notes=region_notes(labels, region),
+            parent_sheet=parent[0] if parent else None,
+            parent_number=parent[1] if parent else None,
+        )
+        nested = await asyncio.to_thread(
+            detect_text_references, doc[page_of_number[sheet]], registry, region
+        )
+        kids = children.setdefault(key, [])
+        for ref in nested:
+            child = (ref.target_sheet_number, ref.detail_num.strip())
+            if child == key or child in kids:
+                continue
+            kids.append(child)
+            if depth + 1 <= max_depth:
+                queue.append((child, ref.kind, depth + 1, key))
+    result.details = list(nodes.values())
 
-        vdetails, labels, text, page = await sheet_ctx(sheet)
-        vd = next((c for c in vdetails if c.number.strip() == detail_num.strip()), None)
-        if vd is None:
-            continue
-        region = tuple(vd.box)
+    # 2. Each asset's reach into that graph, and what it harvests there.
+    reads: dict[tuple[_Key, AssetType], list[tuple[Parameter, float, str]]] = {}
+
+    async def harvest(key: _Key, asset_type: AssetType, want: set[Parameter]):
+        cache_key = (key, asset_type)
+        if cache_key not in reads:
+            page = doc[page_of_number[key[0]]]
+            region = nodes[key].bbox
+            readings: list[tuple[Parameter, float, str]] = []
+            try:
+                grid = await asyncio.to_thread(harvest_measurements, page, want, region)
+            except Exception:
+                grid = {}
+            readings += [(p, v, "detail-grid") for p, v in grid.items()]
+            missing = want - set(grid)
+            if missing:
+                try:
+                    cited = await read_region(page, region, missing, model)
+                except Exception:  # no grounded reading → the asset stays as it is
+                    cited = {}
+                readings += [(p, v, "detail-vlm") for p, v in cited.items() if p in missing]
+            reads[cache_key] = readings
+        return reads[cache_key]
+
+    starts: dict[str, tuple[PhysicalAsset, list[tuple[_Key, str]]]] = {}
+    for asset, sheet, number, kind in seeds:
+        starts.setdefault(asset.id, (asset, []))[1].append(((sheet, number.strip()), kind))
+
+    for asset_id, (asset, origins) in starts.items():
+        reach: dict[_Key, tuple[int, str]] = {}  # BFS order = shallowest first
+        walk = deque((key, 0, kind) for key, kind in origins)
+        while walk:
+            key, depth, kind = walk.popleft()
+            if key not in nodes or key in reach or depth > max_depth:
+                continue
+            reach[key] = (depth, kind)
+            for child in children.get(key, ()):
+                if child in nodes:
+                    walk.append((child, depth + 1, nodes[child].kind))
 
         want = harvest_params.get(asset.type, set())
-        rkey = (sheet, detail_num, asset.type.value)
-        if want:
-            if rkey not in read_cache:
-                try:
-                    read_cache[rkey] = await read_region(page, region, want, text, model)
-                except Exception:
-                    read_cache[rkey] = {}
-            harvested = read_cache[rkey]
-        else:
-            harvested = {}
-
-        details.append(
-            Detail(
-                sheet_number=sheet,
-                number=vd.number.strip(),
-                title=vd.title,
-                bbox=region,
-                kind=kind,
-                measurements=dict(harvested),
-                notes=region_notes(labels, region),
-                depth=depth,
-                parent_sheet=parent_sheet,
-                parent_number=parent_number,
-                source_asset_id=asset.id,
+        fills: dict[Parameter, float] = {}
+        evidence: list[MeasurementEvidence] = []
+        for key, (depth, kind) in reach.items():
+            detail = nodes[key]
+            result.links.append(
+                DetailLink(
+                    asset_id=asset_id, sheet_number=key[0], number=key[1],
+                    depth=depth, kind=kind,
+                )
             )
-        )
-        fills = asset_fills.setdefault(asset.id, {})
-        for param, value in harvested.items():
-            if param not in asset.measurements and param not in fills:
-                fills[param] = value
-
-        # nested callouts inside this detail's region → follow them for this asset,
-        # recording this detail (by sheet+number) as their parent in the chain.
-        this_number = vd.number.strip()
-        for nref in detect_text_references(page, registry, region):
-            queue.append(
-                (asset, nref.target_sheet_number, nref.detail_num, nref.kind,
-                 depth + 1, sheet, this_number)
-            )
-    return details, asset_fills
+            if not want:
+                continue
+            for param, value, source in await harvest(key, asset.type, want):
+                evidence.append(
+                    MeasurementEvidence(
+                        parameter=param, value=value, source=source,
+                        confidence=_CONFIDENCE[source], detail_id=detail.id,
+                    )
+                )
+                detail.measurements.setdefault(param, value)
+                if param not in asset.measurements and param not in fills:
+                    fills[param] = value
+        if fills:
+            result.fills[asset_id] = fills
+        if evidence:
+            result.evidence[asset_id] = evidence
+    return result

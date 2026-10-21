@@ -77,7 +77,7 @@ async def test_detail_links_and_harvests_door(tmp_path, fake_repo, monkeypatch):
     async def fake_detect_details(png, model):
         return [VlmDetail(number="3", title="DOOR JAMB", box=(100, 250, 300, 400))]
 
-    async def fake_read_region(page, region, want, text_layer, model):
+    async def fake_read_region(page, region, want, model):
         return {Parameter.CLEAR_WIDTH: 30.0}
 
     order = [SheetType.FLOOR_PLAN, SheetType.DETAIL]
@@ -103,6 +103,9 @@ async def test_detail_links_and_harvests_door(tmp_path, fake_repo, monkeypatch):
     assert dt["sheet_number"] == "A1.7" and dt["number"] == "3"
     assert dt["measurements"] == {"clear_width": 30.0}
     door = next(a for a in fake_repo.assets.values() if a["type"] == "door")
-    assert dt["source_asset_id"] == door["id"]
+    # the detail node is document-level; the asset→detail hop lives on the link
+    assert fake_repo.detail_links == [
+        {"asset_id": door["id"], "sheet_number": "A1.7", "number": "3", "depth": 0, "kind": "detail"}
+    ]
     assert door["measurements"] == {"clear_width": 30.0}
     assert door["source"] == "detail-referenced"

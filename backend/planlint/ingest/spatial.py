@@ -53,6 +53,7 @@ from planlint.models import (
     AssetType,
     BBox,
     Detail,
+    DetailLink,
     Parameter,
     PhysicalAsset,
     RunEvent,
@@ -779,12 +780,13 @@ async def ingest_floorplan(
                     "reference(s) to assets",
                 )
             )
-            # Follow the reference chain: from each asset's callout, localize the
-            # detail, read its region's grounded dimensions with the spatial reader,
-            # and follow the nested callouts that detail itself prints — so a deep
-            # dimension (a tread two hops away, drawn between stair lines) reaches the
-            # asset. Real-mode only (VLM); bounded + dedup-guarded in the resolver.
+            # Follow the reference chain: the document's detail graph is resolved
+            # once (each detail localized, harvested — geometry first, then the
+            # in-region VLM reader — and scanned for the callouts it prints), then
+            # each asset walks it, so a deep dimension (a tread two hops away, drawn
+            # between stair lines) reaches the asset. Real-mode only (VLM).
             collected_details: list[Detail] = []
+            detail_links: list[DetailLink] = []
             if not settings.planlint_offline_sample:
                 seeds = [
                     (
@@ -796,10 +798,11 @@ async def ingest_floorplan(
                     for sref in collected_references
                     if sref.source_asset_id in asset_by_id
                 ]
-                collected_details, asset_fills = await resolve_reference_chain(
+                chain = await resolve_reference_chain(
                     doc, model, page_of_number, sheet_registry, seeds, _HARVEST_PARAMS
                 )
-                for asset_id, fills in asset_fills.items():
+                collected_details, detail_links = chain.details, chain.links
+                for asset_id, fills in chain.fills.items():
                     asset = asset_by_id.get(asset_id)
                     if asset is None or not fills:
                         continue
@@ -809,7 +812,7 @@ async def ingest_floorplan(
                         max(asset.confidence, 0.9),
                     )
             if collected_details:
-                await repo.save_details(document_id, collected_details)
+                await repo.save_details(document_id, collected_details, detail_links)
                 await emit(
                     RunEvent(
                         stage="ingest:spatial",

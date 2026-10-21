@@ -16,6 +16,7 @@ from planlint.models import (
     CheckResult,
     Constraint,
     Detail,
+    DetailLink,
     PhysicalAsset,
     RegulationClause,
     SheetReference,
@@ -158,14 +159,16 @@ class GraphRepository:
         return rows[0] if rows else None
 
     async def set_document_manual_scale(self, document_id: str, scale_text: str) -> None:
-        """Store a user-entered scale and force re-ingestion: existing sheets
-        and their assets (with all verdict edges) are removed."""
+        """Store a user-entered scale and force re-ingestion: existing sheets, their
+        assets (with all verdict edges) and their details are removed, so the
+        re-ingest starts from a clean slate instead of orphaning the old nodes."""
         await self._run(
             "MATCH (d:Document {id: $id}) "
             "SET d.manual_scale_text = $scale_text, d.ingested = false "
             "WITH d OPTIONAL MATCH (d)-[:HAS_SHEET]->(s:Sheet) "
             "OPTIONAL MATCH (s)-[:CONTAINS]->(a:PhysicalAsset) "
-            "DETACH DELETE s, a",
+            "OPTIONAL MATCH (s)-[:HAS_DETAIL]->(dt:Detail) "
+            "DETACH DELETE s, a, dt",
             id=document_id,
             scale_text=scale_text,
         )
@@ -287,10 +290,14 @@ class GraphRepository:
             out.append(asset)
         return out
 
-    async def save_details(self, document_id: str, details: list[Detail]) -> None:
-        """Create the `Detail` nodes (a specific detail on a sheet) with the content
-        harvested from their region, and the `DETAILED_BY` edge from the referring
-        asset. MERGEd on (document, sheet_number, number) so re-runs are idempotent."""
+    async def save_details(
+        self, document_id: str, details: list[Detail], links: list[DetailLink]
+    ) -> None:
+        """Create the document's `Detail` nodes — one per (sheet, number), with the
+        content harvested from their region — then each asset's `DETAILED_BY` hop
+        (carrying its chain depth) and the `SEE_ALSO` chain between details. MERGEd
+        on (document, sheet_number, number) so re-runs are idempotent; the lookups
+        go through this document's sheets, so a stale node can never be matched."""
         await self._run(
             "MATCH (d:Document {id: $document_id}) "
             "UNWIND $details AS dt "
@@ -298,11 +305,8 @@ class GraphRepository:
             "MERGE (s)-[:HAS_DETAIL]->(n:Detail {document_id: $document_id, "
             "sheet_number: dt.sheet_number, number: dt.number}) "
             "SET n.id = dt.id, n.title = dt.title, n.bbox = dt.bbox, n.kind = dt.kind, "
-            "n.measurements = dt.measurements, n.notes = dt.notes, n.depth = dt.depth, "
-            "n.project_id = d.project_id "
-            "WITH n, dt WHERE dt.source_asset_id IS NOT NULL "
-            "MATCH (a:PhysicalAsset {id: dt.source_asset_id}) "
-            "MERGE (a)-[r:DETAILED_BY]->(n) SET r.kind = dt.kind, r.depth = dt.depth",
+            "n.measurements = dt.measurements, n.notes = dt.notes, "
+            "n.project_id = d.project_id",
             document_id=document_id,
             details=[
                 {
@@ -316,20 +320,29 @@ class GraphRepository:
                         {k.value: v for k, v in dt.measurements.items()}
                     ),
                     "notes": dt.notes,
-                    "depth": dt.depth,
-                    "source_asset_id": dt.source_asset_id,
                 }
                 for dt in details
             ],
         )
-        # Second pass: chain edges (parent detail → the detail its region references).
         await self._run(
             "UNWIND $links AS lk "
-            "MATCH (p:Detail {document_id: $document_id, sheet_number: lk.psheet, number: lk.pnum}) "
-            "MATCH (c:Detail {document_id: $document_id, sheet_number: lk.csheet, number: lk.cnum}) "
+            "MATCH (a:PhysicalAsset {id: lk.asset_id}) "
+            "MATCH (:Document {id: $document_id})-[:HAS_SHEET]->(:Sheet)-[:HAS_DETAIL]->"
+            "(n:Detail {sheet_number: lk.sheet_number, number: lk.number}) "
+            "MERGE (a)-[r:DETAILED_BY]->(n) SET r.kind = lk.kind, r.depth = lk.depth",
+            document_id=document_id,
+            links=[lk.model_dump() for lk in links],
+        )
+        # Chain edges: parent detail → the detail its region references.
+        await self._run(
+            "UNWIND $chain AS lk "
+            "MATCH (:Document {id: $document_id})-[:HAS_SHEET]->(:Sheet)-[:HAS_DETAIL]->"
+            "(p:Detail {sheet_number: lk.psheet, number: lk.pnum}) "
+            "MATCH (:Document {id: $document_id})-[:HAS_SHEET]->(:Sheet)-[:HAS_DETAIL]->"
+            "(c:Detail {sheet_number: lk.csheet, number: lk.cnum}) "
             "MERGE (p)-[:SEE_ALSO]->(c)",
             document_id=document_id,
-            links=[
+            chain=[
                 {
                     "psheet": dt.parent_sheet, "pnum": dt.parent_number,
                     "csheet": dt.sheet_number, "cnum": dt.number,
@@ -595,9 +608,10 @@ class GraphRepository:
             "target_sheet_id: t.id, confidence: ref.confidence}] AS references, "
             "[(a)-[:SPECIFIED_BY]->(sp:Spec) | {code: sp.code, "
             "category: sp.category, description: sp.description}] AS specs, "
-            "[(a)-[:DETAILED_BY]->(dt:Detail) | {sheet_number: dt.sheet_number, "
-            "number: dt.number, title: dt.title, bbox: dt.bbox, kind: dt.kind, "
-            "measurements: dt.measurements, notes: dt.notes, depth: dt.depth, "
+            "[(a)-[r:DETAILED_BY]->(dt:Detail) | {sheet_number: dt.sheet_number, "
+            "number: dt.number, title: dt.title, bbox: dt.bbox, "
+            "kind: coalesce(r.kind, dt.kind), measurements: dt.measurements, "
+            "notes: dt.notes, depth: coalesce(r.depth, 0), "
             "target_sheet_id: head([(sx:Sheet)-[:HAS_DETAIL]->(dt) | sx.id])}] AS details",
             pid=project_id,
             run_id=run_id,

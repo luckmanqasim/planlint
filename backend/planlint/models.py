@@ -110,8 +110,9 @@ class Spec(BaseModel):
 class Detail(BaseModel):
     """A specific numbered detail/view on a sheet (detail 3 on A1.7), located by the
     VLM and grounded against the callout that references it. Carries the content read
-    from *inside its region* — the dimensions and notes drawn there — so a referring
-    asset gets both a precise link and scoped, unambiguous measurements."""
+    from *inside its region* — the dimensions and notes drawn there. One node per
+    (sheet, number) per document: many assets can reference the same detail, so the
+    per-asset hop count lives on the `DetailLink`, not here."""
 
     id: str = Field(default_factory=lambda: _new_id("detail"))
     sheet_number: str  # the sheet the detail lives on, e.g. 'A1.7'
@@ -121,11 +122,41 @@ class Detail(BaseModel):
     kind: str = "detail"  # section | detail | elevation (from the referencing callout)
     measurements: dict[Parameter, float] = Field(default_factory=dict)
     notes: list[str] = Field(default_factory=list)
-    source_asset_id: str | None = None  # the asset whose callout points here
-    depth: int = 0  # hops from the asset's plan callout (0 = directly referenced)
-    # the detail whose region referenced this one (by sheet+number, the node's key)
+    # the detail whose region first referenced this one (by sheet+number, the node's key)
     parent_sheet: str | None = None
     parent_number: str | None = None
+
+
+class DetailLink(BaseModel):
+    """An asset's hop to a detail it reaches through its callout chain: depth 0 is
+    the detail its own plan callout names, depth 1 one the detail itself cites."""
+
+    asset_id: str
+    sheet_number: str
+    number: str
+    depth: int = 0
+    kind: str = "detail"
+
+
+class MeasurementEvidence(BaseModel):
+    """One candidate value for one asset parameter, and exactly where it came from.
+
+    Every source that produced a value is kept — not just the winner — so a reviewer
+    can see why a door is 36″, and the checker can refuse a clean verdict when two
+    strong, grounded sources disagree. `chosen` marks the value the measurement
+    precedence selected; precedence itself is unchanged."""
+
+    parameter: Parameter
+    value: float
+    # schedule | dimension-grid | label | wall-gap | raster-gap | segment |
+    # detail-grid | detail-vlm | elevation | printed-area | raster-fill | slope-label
+    source: str
+    confidence: float
+    grounded: bool = True  # printed text verified / geometry validated
+    chosen: bool = False
+    annotation_id: str | None = None  # the printed text that carried the value
+    definition_id: str | None = None  # the schedule row it was joined from
+    detail_id: str | None = None  # the detail it was harvested from
 
 
 class RegulationClause(BaseModel):
