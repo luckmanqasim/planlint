@@ -366,3 +366,46 @@ async def test_delete_project_cascades_the_link_graph(repo, project_id):
     await repo.delete_project(project_id)
     orphans = await repo._run("MATCH (n {project_id: $pid}) RETURN count(n) AS c", pid=project_id)
     assert orphans[0]["c"] == 0
+
+
+async def _crowd_with_decoy_projects(repo: GraphRepository, query: str, n: int = 60) -> list[str]:
+    """Other projects whose clauses and notes match `query` EXACTLY — strictly closer
+    than anything the project under test has — so a global nearest-neighbour list
+    is entirely theirs."""
+    from planlint.models import Annotation, AnnotationRole
+
+    embedder, ids = FakeEmbedder(), []
+    for _ in range(n):
+        pid = f"proj-test-decoy-{uuid.uuid4().hex[:8]}"
+        doc = f"doc-{uuid.uuid4().hex[:8]}"
+        await repo.create_project(pid, "decoy")
+        await repo.create_document(doc, pid, "codebook", "decoy.pdf", "/tmp/decoy.pdf")
+        clause = RegulationClause(clause_id="999.9", title="Decoy", text=query)
+        await repo.upsert_clauses(doc, [clause], [embedder.embed_one(query)])
+        plan = f"doc-{uuid.uuid4().hex[:8]}"
+        await repo.create_document(plan, pid, "floorplan", "decoy-plan.pdf", "/tmp/decoy-plan.pdf")
+        sheet = f"sheet-{uuid.uuid4().hex[:8]}"
+        await repo.create_sheet(sheet, plan, 0, 612, 792, None, None)
+        note = Annotation(sheet_id=sheet, page_number=0, text=query, bbox=(0, 0, 10, 10),
+                          role=AnnotationRole.NOTE)
+        await repo.save_annotations(sheet, [note], [embedder.embed_one(query)])
+        ids.append(pid)
+    return ids
+
+
+async def test_vector_search_is_scoped_before_ranking(repo, project_id):
+    # The same codebook in many projects (or simply closer clauses elsewhere) must
+    # never crowd a project's own clauses out of its retrieval: the project is
+    # seeded first, then outnumbered by strictly closer decoys elsewhere.
+    query = "door clear width requirement"
+    seeded = await seed_project(repo, project_id)
+    decoys = await _crowd_with_decoy_projects(repo, query, n=100)
+    try:
+        hits = await repo.vector_search(project_id, seeded["embedder"].embed_one(query))
+        assert [h["clause"]["clause_id"] for h in hits][:1] == ["404.2.3"]
+        found = await repo.search(project_id, "nothing-matches-this-keyword", seeded["embedder"].embed_one(query))
+        assert found and all(h["id"] != "" for h in found)
+        assert {h["label"] for h in found} >= {"Regulation"}
+    finally:
+        for pid in decoys:
+            await repo.delete_project(pid)

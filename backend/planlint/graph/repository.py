@@ -200,7 +200,7 @@ class GraphRepository:
         for label in labels:
             await self._run(
                 f"MATCH (n:{label} {{{key}: $value}}) "
-                "CALL { WITH n DETACH DELETE n } IN TRANSACTIONS OF 5000 ROWS",
+                "CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF 5000 ROWS",
                 value=value,
             )
 
@@ -867,17 +867,19 @@ class GraphRepository:
                 )
             )
         if embedding is not None:
-            for index in ("annotation_embedding", "definition_embedding", "regulation_embedding"):
+            # Exact similarity within the project, for the same reason as
+            # vector_search: a global top-k filtered afterwards can be all elsewhere.
+            for label in ("Annotation", "Definition", "Regulation"):
                 ranked.append(
                     (
                         "semantic",
                         await self._run(
-                            "CALL db.index.vector.queryNodes($index, $overfetch, $embedding) "
-                            "YIELD node, score WHERE node.project_id = $pid "
-                            f"RETURN {_node('node')} AS node, score "
-                            "ORDER BY score DESC LIMIT $k",
-                            index=index, overfetch=limit * 5, embedding=embedding,
-                            pid=project_id, k=limit,
+                            f"MATCH (node:{label} {{project_id: $pid}}) "
+                            "WHERE node.embedding IS NOT NULL "
+                            "WITH node, vector.similarity.cosine(node.embedding, $embedding) AS score "
+                            "ORDER BY score DESC LIMIT $k "
+                            f"RETURN {_node('node')} AS node, score",
+                            embedding=embedding, pid=project_id, k=limit,
                         ),
                     )
                 )
@@ -945,15 +947,16 @@ class GraphRepository:
         self, project_id: str, embedding: list[float], k: int | None = None
     ) -> list[dict]:
         k = k or settings.retrieval_top_k
-        # Over-fetch, then scope to this project's codebooks.
+        # Ranked exactly, within the project. A global nearest-neighbour query
+        # filtered afterwards lets other projects' clauses — the same codebook
+        # uploaded elsewhere has identical embeddings — crowd this project's own
+        # clauses out of the top k entirely, leaving its assets with no verdicts.
         rows = await self._run(
-            "CALL db.index.vector.queryNodes('regulation_embedding', $overfetch, $embedding) "
-            "YIELD node, score "
-            "WHERE node.project_id = $pid "
+            "MATCH (node:Regulation {project_id: $pid}) WHERE node.embedding IS NOT NULL "
+            "WITH node, vector.similarity.cosine(node.embedding, $embedding) AS score "
+            "ORDER BY score DESC LIMIT $k "
             "RETURN node {.id, .clause_id, .title, .hierarchy_path, .text, .page, .bbox, "
-            ".document_id} AS clause, score "
-            "ORDER BY score DESC LIMIT $k",
-            overfetch=k * 5,
+            ".document_id} AS clause, score",
             embedding=embedding,
             pid=project_id,
             k=k,
