@@ -59,7 +59,8 @@ const MEASURE_ORDER = [
   "slope",
 ] as const;
 
-function formatMeasure(key: string, value: number): string {
+/** A measurement in its display unit (inches, m², or a bare slope ratio). */
+export function formatMeasure(key: string, value: number): string {
   if (key === "area_m2") return `${value} m²`;
   if (key === "slope") return `${value}`;
   return formatInches(value);

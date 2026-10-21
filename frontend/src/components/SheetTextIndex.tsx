@@ -1,0 +1,80 @@
+"use client";
+
+// The Text tab: every line of text on the current sheet, grouped by what it is
+// (room names, tags, dimensions, notes…) with a filter. Selecting a row selects
+// that text and brings it into view on the canvas, zoomed until it is readable.
+
+import { useState } from "react";
+
+import { groupTextByRole } from "@/lib/connections";
+import { familyTextClass, roleFamily } from "@/lib/links";
+import type { Annotation } from "@/lib/types";
+
+interface Props {
+  annotations: Annotation[] | null; // null while the sheet's text is loading
+  error: string | null;
+  selectedAnnotationId: string | null;
+  onSelect: (annotation: Annotation) => void;
+}
+
+export default function SheetTextIndex({ annotations, error, selectedAnnotationId, onSelect }: Props) {
+  const [query, setQuery] = useState("");
+
+  if (error) {
+    return <p className="px-4 py-6 text-xs text-fail">Couldn&apos;t load this sheet&apos;s text: {error}</p>;
+  }
+  if (!annotations) {
+    return <p className="px-4 py-6 text-xs text-ink-dim">Reading the sheet&apos;s text…</p>;
+  }
+  if (annotations.length === 0) {
+    return (
+      <p className="px-4 py-6 text-xs text-ink-dim">
+        No text was read from this sheet. Run verification to ingest it.
+      </p>
+    );
+  }
+
+  const groups = groupTextByRole(annotations, query);
+
+  return (
+    <div>
+      <div className="sticky top-0 z-10 border-b border-edge bg-surface-1/95 px-3 py-2 backdrop-blur">
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Filter this sheet's text"
+          aria-label="Filter this sheet's text"
+          className="w-full rounded-lg border border-edge bg-surface-2 px-2.5 py-1 text-xs placeholder:text-ink-dim/60 focus:outline-2 focus:outline-accent"
+        />
+      </div>
+
+      {groups.length === 0 ? (
+        <p className="px-4 py-6 text-xs text-ink-dim">No text matches. Clear the filter.</p>
+      ) : (
+        groups.map((group) => (
+          <section key={group.role}>
+            <h4 className={`px-4 pt-3 pb-1 text-xs font-medium ${familyTextClass(roleFamily(group.role))}`}>
+              {group.label} ({group.items.length})
+            </h4>
+            {group.items.map((annotation) => (
+              <button
+                key={annotation.id}
+                onClick={() => onSelect(annotation)}
+                className={`flex w-full items-baseline gap-2 border-b border-edge px-4 py-1.5 text-left text-xs hover:bg-surface-2 focus:outline-2 focus:-outline-offset-2 focus:outline-accent ${
+                  selectedAnnotationId === annotation.id ? "bg-surface-2" : ""
+                }`}
+              >
+                <span className="min-w-0 flex-1 truncate text-ink">{annotation.text}</span>
+                {annotation.links.length > 0 && (
+                  <span className="shrink-0 text-ink-dim tabular-nums">
+                    {annotation.links.length} {annotation.links.length === 1 ? "link" : "links"}
+                  </span>
+                )}
+              </button>
+            ))}
+          </section>
+        ))
+      )}
+    </div>
+  );
+}

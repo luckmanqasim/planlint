@@ -28,7 +28,7 @@ export default function HomePage() {
   const router = useRouter();
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [name, setName] = useState("");
-  const [busy, setBusy] = useState<"create" | "sample" | null>(null);
+  const [busy, setBusy] = useState<"create" | "door-audit" | "drawing-set" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -62,10 +62,10 @@ export default function HomePage() {
     }
   }
 
-  async function loadSample() {
-    setBusy("sample");
+  async function loadSample(variant: "door-audit" | "drawing-set") {
+    setBusy(variant);
     try {
-      const project = await api.createSampleProject();
+      const project = await api.createSampleProject(variant);
       router.push(`/project/${project.id}`);
     } catch (e) {
       setError(String(e));
@@ -173,24 +173,29 @@ export default function HomePage() {
             {busy === "create" && spinner}
             Create project
           </button>
-          <button
-            onClick={loadSample}
-            disabled={busy !== null}
-            className="flex items-center gap-2 rounded-lg border border-edge bg-surface-2 px-4 py-2 hover:bg-edge disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {busy === "sample" && (
-              <span
-                aria-hidden
-                className="size-3.5 animate-spin rounded-full border-2 border-ink/30 border-t-ink"
-              />
-            )}
-            Load sample project
-          </button>
+          {(["door-audit", "drawing-set"] as const).map((variant) => (
+            <button
+              key={variant}
+              onClick={() => loadSample(variant)}
+              disabled={busy !== null}
+              className="flex items-center gap-2 rounded-lg border border-edge bg-surface-2 px-4 py-2 hover:bg-edge disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {busy === variant && (
+                <span
+                  aria-hidden
+                  className="size-3.5 animate-spin rounded-full border-2 border-ink/30 border-t-ink"
+                />
+              )}
+              {variant === "door-audit" ? "Load sample plan" : "Load sample drawing set"}
+            </button>
+          ))}
         </div>
         <p className="mt-3 text-xs text-ink-dim">
-          The sample bundles a vector floor plan and an excerpt of the 2010 ADA
-          Standards (public domain) — including one door that violates the 32″
-          clear-width rule.
+          Both samples check against an excerpt of the 2010 ADA Standards (public
+          domain). The sample plan is one floor plan with a door that violates the
+          32″ clear-width rule. The sample drawing set is four linked sheets (cover
+          and general notes, floor plan, schedules, details) where the door schedule
+          and the plan disagree about door D4.
         </p>
       </div>
 

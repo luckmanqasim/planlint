@@ -14,6 +14,10 @@
   --color-pass: #34d399; /* COMPLIES_WITH */
   --color-fail: #f87171; /* VIOLATES */
   --color-review: #fbbf24; /* NEEDS_REVIEW */
+  /* Link graph families (lib/links.ts): text that identifies an element, and
+     text that carries one of its measurements. References reuse the accent. */
+  --color-link: #b49cff;
+  --color-measure: #67d8ee;
 
   --font-sans:
     ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;

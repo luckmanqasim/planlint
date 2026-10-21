@@ -1,9 +1,11 @@
 "use client";
 
-// The selected asset's detail card, pinned atop the right pane: what it is, how
-// trustworthy its geometry is, its measurements, and the clauses that govern it.
-// This is the asset→clause half of the cross-reference — each clause row focuses
-// that clause in the Clauses list.
+// The selected asset's detail card, pinned atop the right pane: what it is, where
+// it sits on the grid, how trustworthy its geometry is, its measurements, and the
+// clauses that govern it. This is the asset→clause half of the cross-reference —
+// each clause row focuses that clause in the Clauses list. Everything else the
+// drawing says about the asset (schedule rows, notes, details, references) lives
+// in the Connections panel below it.
 
 import {
   assetDisplayName,
@@ -26,8 +28,8 @@ interface Props {
   verified?: boolean;
   onFocusClause: (regulationId: string) => void;
   onViewClause?: (view: CodebookView) => void;
-  /** Jump to another sheet — used by the cross-sheet reference chips. */
-  onSelectSheet?: (sheetId: string) => void;
+  /** Bring the asset back into view — after a jump has moved elsewhere. */
+  onLocate?: () => void;
 }
 
 export default function AssetInspector({
@@ -35,12 +37,12 @@ export default function AssetInspector({
   verified,
   onFocusClause,
   onViewClause,
-  onSelectSheet,
+  onLocate,
 }: Props) {
   if (!asset) {
     return (
       <div className="border-b border-edge px-4 py-3 text-xs text-ink-dim">
-        Select an asset to see its measurements and governing clauses.
+        Select an asset or any text on the plan to see what it connects to.
       </div>
     );
   }
@@ -68,6 +70,22 @@ export default function AssetInspector({
         >
           {quality.label}
         </span>
+        {asset.grid_ref && (
+          <span
+            title="Grid location of the element's centre"
+            className="rounded bg-surface-1 px-1.5 py-0.5 font-mono text-xs text-ink-dim"
+          >
+            Grid {asset.grid_ref}
+          </span>
+        )}
+        {onLocate && (
+          <button
+            onClick={onLocate}
+            className="ml-auto rounded px-1.5 py-0.5 text-xs text-ink-dim hover:bg-surface-1 hover:text-ink"
+          >
+            Show on plan
+          </button>
+        )}
       </div>
 
       {measures.length > 0 && (
@@ -136,101 +154,6 @@ export default function AssetInspector({
             ? "No applicable clauses found for this asset."
             : "No governing clauses yet \u2014 run verification against a codebook."}
         </p>
-      )}
-
-      {asset.references.length > 0 && onSelectSheet && (
-        <div className="mt-3">
-          <div className="mb-1 text-xs font-medium text-ink-dim">
-            Referenced on ({asset.references.length})
-          </div>
-          <div className="flex flex-wrap gap-1">
-            {asset.references.map((ref, i) => (
-              <button
-                key={i}
-                onClick={() => onSelectSheet(ref.target_sheet_id)}
-                title={`Go to sheet ${ref.target_sheet_number ?? ""}`}
-                className="inline-flex items-center gap-1 rounded border border-edge bg-surface-2/40 px-1.5 py-0.5 text-xs hover:bg-surface-2"
-              >
-                <span className="capitalize text-ink-dim">{ref.kind}</span>
-                <span className="font-mono text-ink">
-                  {ref.detail_num ? `${ref.detail_num}/` : ""}
-                  {ref.target_sheet_number ?? "?"}
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {asset.details.length > 0 && (
-        <div className="mt-3">
-          <div className="mb-1 text-xs font-medium text-ink-dim">
-            Detailed by ({asset.details.length})
-          </div>
-          <div className="flex flex-col gap-1.5">
-            {[...asset.details]
-              .sort((a, b) => a.depth - b.depth)
-              .map((d, i) => (
-              <div key={i} className="rounded border border-edge bg-surface-2/40 px-2 py-1.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="min-w-0 truncate">
-                    {d.depth > 0 && (
-                      <span className="mr-1 text-ink-dim/70" title={`${d.depth} hop(s) down the reference chain`}>
-                        ↳
-                      </span>
-                    )}
-                    <span className="font-mono text-ink">
-                      {d.number}/{d.sheet_number}
-                    </span>
-                    {d.title && <span className="ml-1.5 text-ink-dim">{d.title}</span>}
-                  </span>
-                  {onSelectSheet && d.target_sheet_id && (
-                    <button
-                      onClick={() => onSelectSheet(d.target_sheet_id!)}
-                      title={`Go to sheet ${d.sheet_number}`}
-                      className="shrink-0 rounded px-1 text-ink-dim hover:bg-surface-2 hover:text-ink"
-                    >
-                      ⧉
-                    </button>
-                  )}
-                </div>
-                {Object.entries(d.measurements).length > 0 && (
-                  <div className="mt-1 flex flex-wrap gap-x-3 text-ink-dim">
-                    {Object.entries(d.measurements).map(([k, v]) => (
-                      <span key={k}>
-                        {k.replace(/_/g, " ")} <span className="font-mono text-ink">{v}″</span>
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {d.notes.length > 0 && (
-                  <div className="mt-0.5 line-clamp-2 text-ink-dim/80">{d.notes.join(" · ")}</div>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {asset.specs.length > 0 && (
-        <div className="mt-3">
-          <div className="mb-1 text-xs font-medium text-ink-dim">
-            Specified ({asset.specs.length})
-          </div>
-          <div className="flex flex-col gap-1">
-            {asset.specs.map((s, i) => (
-              <div key={i} className="flex items-start gap-2 text-xs">
-                <span className="shrink-0 rounded bg-surface-2 px-1.5 py-0.5 font-mono text-ink">
-                  {s.code}
-                </span>
-                <span className="text-ink-dim">
-                  {s.description}
-                  {s.category && <span className="ml-1 opacity-60">({s.category})</span>}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
       )}
     </div>
   );

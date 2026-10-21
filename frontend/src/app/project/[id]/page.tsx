@@ -1,24 +1,44 @@
 "use client";
 
 // Project workspace: uploads, verification runs, and the two-pane review
-// surface (plan canvas ↔ clause pane). Owns the sheet/asset selection model
-// that keeps the two panes in sync in both directions.
+// surface (plan canvas ↔ clause pane). Owns the selection model — an asset or a
+// piece of drawing text, never both — that keeps the panes in sync, and the one
+// jump rule (lib/navigate.ts) every connection row and link follows: open the
+// target's sheet, select it, and bring it into view. The selection is mirrored
+// in the URL (?sheet=&asset=&ann=), so a shared link reopens exactly that view.
+// Ctrl/Cmd+K opens the command palette over the whole set.
 
 import Link from "next/link";
 import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import AnnotationInspector from "@/components/AnnotationInspector";
 import AssetIndex from "@/components/AssetIndex";
 import AssetInspector from "@/components/AssetInspector";
 import CodebookModal, { type CodebookView } from "@/components/CodebookModal";
 import CodePane from "@/components/CodePane";
+import CommandPalette from "@/components/CommandPalette";
 import ConfirmDialog, { type ConfirmRequest } from "@/components/ConfirmDialog";
+import ConnectionsPanel from "@/components/ConnectionsPanel";
 import PlanViewer from "@/components/PlanViewer";
 import RunProgress from "@/components/RunProgress";
+import SheetTextIndex from "@/components/SheetTextIndex";
 import Toasts, { useToasts } from "@/components/Toasts";
 import { api } from "@/lib/api";
+import { connectionsOnSheet } from "@/lib/connections";
+import { buildDeepLink, parseDeepLink } from "@/lib/deeplink";
+import { planJump } from "@/lib/navigate";
+import type { Connection, FocusTarget, TextLayer } from "@/lib/overlay";
 import { useVerificationRun } from "@/lib/useVerificationRun";
 import { verdictGlyph, worstBoxVerdict } from "@/lib/verdicts";
-import type { Asset, Results, Sheet, Verdict } from "@/lib/types";
+import type {
+  Annotation,
+  Asset,
+  AssetContext,
+  NodeRef,
+  Results,
+  Sheet,
+  Verdict,
+} from "@/lib/types";
 
 const VERDICT_KEYS = [
   "verdict:VIOLATES",
@@ -32,6 +52,13 @@ interface Selection {
   assetId: string;
 }
 
+interface TextSelection {
+  sheetId: string;
+  annotationId: string;
+}
+
+const NO_CONNECTIONS: Connection[] = [];
+
 const KIND_ICON = { floorplan: "▤", codebook: "§" } as const;
 
 export default function ProjectPage({ params }: { params: Promise<{ id: string }> }) {
@@ -43,7 +70,21 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
   const [scaleInput, setScaleInput] = useState("");
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const [hidden, setHidden] = useState<Set<string>>(new Set());
-  const [rightTab, setRightTab] = useState<"clauses" | "assets">("clauses");
+  const [rightTab, setRightTab] = useState<"clauses" | "assets" | "text">("clauses");
+  const [textSelection, setTextSelection] = useState<TextSelection | null>(null);
+  const [textLayer, setTextLayer] = useState<TextLayer>("off");
+  const [focus, setFocus] = useState<FocusTarget | null>(null);
+  const focusSeq = useRef(0);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  // Each sheet's text layer, fetched the first time the sheet is shown and kept
+  // until the results change — so text selected on one sheet still resolves
+  // after a jump to another.
+  const [textCache, setTextCache] = useState<Record<string, Annotation[]>>({});
+  const [textError, setTextError] = useState<{ sheetId: string; message: string } | null>(null);
+  const [context, setContext] = useState<AssetContext | null>(null);
+  const [contextError, setContextError] = useState<{ assetId: string; message: string } | null>(
+    null,
+  );
   const [focusClauseId, setFocusClauseId] = useState<string | null>(null);
   const [codebookView, setCodebookView] = useState<CodebookView | null>(null);
   const [dragKind, setDragKind] = useState<"floorplan" | "codebook" | null>(null);
@@ -67,6 +108,11 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
             ? prev
             : null,
         );
+        setTextSelection((prev) =>
+          prev && data.sheets.some((s) => s.id === prev.sheetId) ? prev : null,
+        );
+        setTextCache({});
+        setTextError(null);
         setSheetIndex((prev) => Math.max(0, Math.min(prev, data.sheets.length - 1)));
       })
       .catch((e) => setError(String(e)));
@@ -117,6 +163,127 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
     );
   }, [selection, sheets]);
 
+  const sheetId = sheet?.id ?? null;
+  const sheetText = sheetId ? textCache[sheetId] : undefined;
+
+  // Fetch the current sheet's text layer once; a sheet switch aborts the fetch.
+  useEffect(() => {
+    if (!sheetId || sheetText) return;
+    const controller = new AbortController();
+    api
+      .sheetAnnotations(sheetId, controller.signal)
+      .then((items) => setTextCache((prev) => ({ ...prev, [sheetId]: items })))
+      .catch((e) => {
+        if (!controller.signal.aborted) setTextError({ sheetId, message: String(e) });
+      });
+    return () => controller.abort();
+  }, [sheetId, sheetText]);
+
+  const selectedAssetId = selectedAsset?.id ?? null;
+
+  // The selected asset's connections; re-fetched when results change, since a
+  // verification run re-ingests and re-links.
+  useEffect(() => {
+    if (!selectedAssetId) return;
+    const controller = new AbortController();
+    api
+      .assetContext(selectedAssetId, controller.signal)
+      .then((data) => {
+        setContext(data);
+        setContextError(null);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) {
+          setContextError({ assetId: selectedAssetId, message: String(e) });
+        }
+      });
+    return () => controller.abort();
+  }, [selectedAssetId, results]);
+
+  const assetContext = context && context.asset.id === selectedAssetId ? context : null;
+  const assetContextError =
+    contextError && contextError.assetId === selectedAssetId ? contextError.message : null;
+
+  const selectedAnnotation: Annotation | null = useMemo(() => {
+    if (!textSelection) return null;
+    return (
+      textCache[textSelection.sheetId]?.find((a) => a.id === textSelection.annotationId) ?? null
+    );
+  }, [textSelection, textCache]);
+
+  // What the selection links to on the sheet in view — the canvas draws these.
+  const connections = useMemo(() => {
+    if (!sheetId) return NO_CONNECTIONS;
+    if (selectedAnnotation) return connectionsOnSheet(selectedAnnotation.links, sheetId);
+    if (assetContext) return connectionsOnSheet(assetContext.links, sheetId);
+    return NO_CONNECTIONS;
+  }, [sheetId, selectedAnnotation, assetContext]);
+
+  function focusOn(bbox: number[] | null) {
+    if (bbox) setFocus({ bbox, nonce: ++focusSeq.current });
+  }
+
+  // Mirror what is on screen into the URL. Declared before the restore below:
+  // in the commit where results first arrive, it must not overwrite the incoming
+  // link with the default view. history.replaceState (which the Next router
+  // tracks) rather than router.replace: no history entry and no server round
+  // trip per click.
+  const restoredRef = useRef(false);
+  const pendingTextFocusRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!restoredRef.current) return;
+    const query = buildDeepLink(window.location.search, {
+      sheet: sheetId ?? undefined,
+      asset: selection && selection.sheetId === sheetId ? selection.assetId : undefined,
+      ann:
+        textSelection && textSelection.sheetId === sheetId ? textSelection.annotationId : undefined,
+    });
+    if (query !== window.location.search) {
+      window.history.replaceState(null, "", `${window.location.pathname}${query}`);
+    }
+  }, [sheetId, selection, textSelection]);
+
+  // Reopen a shared link once the project's results are in.
+  useEffect(() => {
+    if (!results || restoredRef.current) return;
+    restoredRef.current = true;
+    const link = parseDeepLink(window.location.search);
+    if (!link.sheet) return;
+    const index = results.sheets.findIndex((s) => s.id === link.sheet);
+    if (index < 0) {
+      pushToast("This link points to a sheet that is no longer in the project");
+      return;
+    }
+    const target = results.sheets[index];
+    setSheetIndex(index);
+    const asset = link.asset ? target.assets.find((a) => a.id === link.asset) : undefined;
+    if (asset) {
+      setSelection({ sheetId: target.id, assetId: asset.id });
+      focusOn(asset.bbox);
+    } else if (link.ann) {
+      setTextSelection({ sheetId: target.id, annotationId: link.ann });
+      pendingTextFocusRef.current = link.ann; // its box is known once the text loads
+    }
+  }, [results, pushToast]);
+
+  useEffect(() => {
+    if (selectedAnnotation && pendingTextFocusRef.current === selectedAnnotation.id) {
+      pendingTextFocusRef.current = null;
+      focusOn(selectedAnnotation.bbox);
+    }
+  }, [selectedAnnotation]);
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   function setSelectedAsset(sheet: Sheet | null, asset: Asset | null) {
     if (!sheet || !asset) {
       setSelection(null);
@@ -139,10 +306,52 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
   function switchSheet(index: number) {
     setSheetIndex(index);
     setSelection(null); // a selection from another sheet would be invisible
+    setTextSelection(null);
   }
 
   function selectOnCurrentSheet(asset: Asset | null) {
     setSelectedAsset(sheet, asset);
+    if (asset) setTextSelection(null);
+  }
+
+  function selectText(annotation: Annotation | null) {
+    setTextSelection(
+      annotation ? { sheetId: annotation.sheet_id, annotationId: annotation.id } : null,
+    );
+    if (annotation) setSelection(null);
+  }
+
+  // A jump keeps the current selection when the target has nothing to select
+  // (a schedule row, a note, a detail), so the panel the reviewer came from stays.
+  function navigateTo(node: NodeRef) {
+    const jump = planJump(node, sheets);
+    if (!jump) {
+      pushToast("That item is no longer in this project");
+      return;
+    }
+    if (jump.kind === "clause") {
+      setRightTab("clauses");
+      setFocusClauseId(jump.regulationId);
+      return;
+    }
+    const target = sheets[jump.sheetIndex];
+    setSheetIndex(jump.sheetIndex);
+    if (jump.assetId) {
+      setSelection({ sheetId: target.id, assetId: jump.assetId });
+      setTextSelection(null);
+    } else if (jump.annotationId) {
+      setTextSelection({ sheetId: target.id, annotationId: jump.annotationId });
+      setSelection(null);
+    }
+    focusOn(jump.bbox);
+  }
+
+  function locateSelectedAsset() {
+    if (!selection || !selectedAsset) return;
+    const index = sheets.findIndex((s) => s.id === selection.sheetId);
+    if (index < 0) return;
+    setSheetIndex(index);
+    focusOn(selectedAsset.bbox);
   }
 
   const toggleHidden = useCallback((key: string) => {
@@ -271,6 +480,13 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
             {results?.project.name ?? projectId}
           </span>
         </nav>
+        <button
+          onClick={() => setPaletteOpen(true)}
+          className="ml-2 flex min-w-40 items-center gap-3 rounded-lg border border-edge bg-surface-2 px-3 py-1.5 text-xs text-ink-dim hover:border-accent/60 hover:text-ink"
+        >
+          <span className="flex-1 text-left">Search the set</span>
+          <kbd className="rounded border border-edge px-1 font-sans text-[10px]">Ctrl K</kbd>
+        </button>
         <div className="flex-1" />
         {summary.VIOLATES > 0 && (
           <button
@@ -446,6 +662,13 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
               onSelectAsset={selectOnCurrentSheet}
               hidden={hidden}
               onToggleHidden={toggleHidden}
+              annotations={sheetText}
+              textLayer={textLayer}
+              onTextLayerChange={setTextLayer}
+              selectedAnnotationId={textSelection?.annotationId ?? null}
+              onSelectAnnotation={selectText}
+              connections={connections}
+              focus={focus}
             />
           ) : !hasRequiredDocs ? (
             <div className="flex h-full items-center justify-center p-8">
@@ -500,27 +723,43 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
         </div>
 
         <div className="flex min-h-0 flex-col overflow-hidden bg-surface-1">
-          <div className="max-h-[45%] shrink-0 overflow-y-auto">
-            <AssetInspector
-              asset={selectedAsset}
-              verified={sheets.some((s) => s.assets.some((a) => a.verdicts.length > 0))}
-              onFocusClause={(regId) => {
-                setRightTab("clauses");
-                setFocusClauseId(regId);
-              }}
-              onViewClause={setCodebookView}
-              onSelectSheet={(sheetId) => {
-                const idx = sheets.findIndex((s) => s.id === sheetId);
-                if (idx >= 0) switchSheet(idx);
-              }}
-            />
+          <div className="max-h-[55%] shrink-0 overflow-y-auto">
+            {selectedAnnotation && textSelection ? (
+              <AnnotationInspector
+                annotation={selectedAnnotation}
+                sheetNumber={sheets.find((s) => s.id === textSelection.sheetId)?.sheet_number ?? null}
+                onNavigate={navigateTo}
+                onClear={() => setTextSelection(null)}
+              />
+            ) : (
+              <>
+                <AssetInspector
+                  asset={selectedAsset}
+                  verified={sheets.some((s) => s.assets.some((a) => a.verdicts.length > 0))}
+                  onFocusClause={(regId) => {
+                    setRightTab("clauses");
+                    setFocusClauseId(regId);
+                  }}
+                  onViewClause={setCodebookView}
+                  onLocate={selectedAsset ? locateSelectedAsset : undefined}
+                />
+                {selectedAsset && (
+                  <ConnectionsPanel
+                    context={assetContext}
+                    error={assetContextError}
+                    onNavigate={navigateTo}
+                    onViewClause={setCodebookView}
+                  />
+                )}
+              </>
+            )}
           </div>
           <div
             role="tablist"
             aria-label="Review views"
             className="flex shrink-0 gap-1 border-b border-edge px-3 py-2"
           >
-            {(["clauses", "assets"] as const).map((tab) => (
+            {(["clauses", "assets", "text"] as const).map((tab) => (
               <button
                 key={tab}
                 role="tab"
@@ -547,12 +786,22 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                 focusClauseId={focusClauseId}
                 onViewClause={setCodebookView}
               />
-            ) : (
+            ) : rightTab === "assets" ? (
               <AssetIndex
                 assets={sheet?.assets ?? []}
                 hidden={hidden}
                 selectedAssetId={selectedAsset?.id ?? null}
                 onSelect={selectOnCurrentSheet}
+              />
+            ) : (
+              <SheetTextIndex
+                annotations={sheetText ?? null}
+                error={textError && textError.sheetId === sheetId ? textError.message : null}
+                selectedAnnotationId={textSelection?.annotationId ?? null}
+                onSelect={(annotation) => {
+                  selectText(annotation);
+                  focusOn(annotation.bbox);
+                }}
               />
             )}
           </div>
@@ -561,6 +810,13 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
 
       <ConfirmDialog request={confirm} onClose={() => setConfirm(null)} />
       <CodebookModal view={codebookView} onClose={() => setCodebookView(null)} />
+      <CommandPalette
+        open={paletteOpen}
+        projectId={projectId}
+        sheets={sheets}
+        onClose={() => setPaletteOpen(false)}
+        onNavigate={navigateTo}
+      />
       <Toasts toasts={toasts} />
     </main>
   );

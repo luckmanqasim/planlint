@@ -53,6 +53,112 @@ export interface Asset {
   references: SheetRef[];
   specs: Spec[];
   details: DetailRef[];
+  grid_ref?: string | null;
+  link_count?: number;
+  evidence?: Evidence[];
+}
+
+// ---- link graph (GET /sheets/{id}/annotations, /assets/{id}/context, …) ----
+
+export type AnnotationRole =
+  | "title" | "sheet_number" | "title_block" | "scale" | "dimension" | "area" | "slope"
+  | "level" | "room_name" | "room_number" | "opening_tag" | "spec_tag" | "keynote_tag"
+  | "callout" | "grid_label" | "code_citation" | "note" | "schedule" | "legend"
+  | "revision" | "other";
+
+export type LinkKind =
+  | "ANNOTATES" | "MEASURES" | "KEYED_TO" | "DEFINED_BY" | "APPLIES_TO"
+  | "REFERS_TO" | "CITES" | "CONNECTS" | "WITHIN" | "MENTIONS";
+
+export type LinkMethod =
+  | "containment" | "leader" | "proximity" | "key-match" | "dimension-line"
+  | "scope" | "geometry" | "registry" | "ai";
+
+export type NodeLabel =
+  | "Annotation" | "PhysicalAsset" | "Definition" | "Detail" | "Sheet" | "Regulation";
+
+/** The far end of a link, with enough to name it and jump to it. */
+export interface NodeRef {
+  label: NodeLabel;
+  id: string;
+  title: string;
+  subtitle: string;
+  text: string | null;
+  role: string | null;
+  kind: string | null;
+  type: string | null;
+  key: string | null;
+  fields: Record<string, string> | null;
+  sheet_id: string | null;
+  page_number: number | null;
+  bbox: number[] | null;
+  document_id: string | null;
+}
+
+export interface LinkEdge {
+  kind: LinkKind;
+  direction: "in" | "out";
+  method: LinkMethod;
+  confidence: number;
+  rationale: string;
+  node: NodeRef;
+}
+
+export interface Annotation {
+  id: string;
+  sheet_id: string;
+  page_number: number;
+  text: string;
+  bbox: [number, number, number, number];
+  role: AnnotationRole;
+  font_size: number | null;
+  source: "text-layer" | "ocr";
+  role_source: "rule" | "ai";
+  confidence: number;
+  key: string | null;
+  value: number | null;
+  unit: string | null;
+  citations: string[];
+  refs: string[];
+  links: LinkEdge[];
+}
+
+export interface Evidence {
+  parameter: string;
+  value: number;
+  source: string;
+  confidence: number;
+  grounded: boolean;
+  chosen: boolean;
+  annotation_id: string | null;
+  definition_id: string | null;
+  detail_id: string | null;
+  node?: NodeRef | null;
+}
+
+export interface AssetContext {
+  asset: Omit<Asset, "verdicts" | "references" | "specs" | "details"> & {
+    sheet_id: string;
+    sheet_number: string | null;
+    document_id: string | null;
+  };
+  evidence: Evidence[];
+  links: LinkEdge[];
+  details: { kind: string; depth: number; node: NodeRef }[];
+  references: { kind: string; detail_num: string; confidence: number; node: NodeRef }[];
+  citations: { via: string; node: NodeRef }[];
+  disagreements: string[];
+}
+
+export interface AnnotationContext {
+  annotation: Omit<Annotation, "links"> & { sheet_number: string | null; document_id: string | null };
+  links: LinkEdge[];
+}
+
+export interface SearchHit extends NodeRef {
+  snippet: string;
+  score: number;
+  via: ("keyword" | "semantic")[];
 }
 
 export interface Sheet {

@@ -2,7 +2,15 @@
 // components never call fetch directly. Errors surface as thrown Error(status +
 // body); the SSE helper returns an unsubscribe and settles exactly once.
 
-import type { ProjectSummary, Results, RunEvent } from "./types";
+import type {
+  Annotation,
+  AnnotationContext,
+  AssetContext,
+  ProjectSummary,
+  Results,
+  RunEvent,
+  SearchHit,
+} from "./types";
 
 export const API_URL =
   process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
@@ -39,10 +47,31 @@ export const api = {
       body: JSON.stringify({ name }),
     }).then((r) => json<{ id: string }>(r)),
 
-  createSampleProject: () =>
-    fetch(`${API_URL}/projects/sample`, { method: "POST" }).then((r) =>
+  createSampleProject: (variant: "door-audit" | "drawing-set" = "door-audit") =>
+    fetch(`${API_URL}/projects/sample?variant=${variant}`, { method: "POST" }).then((r) =>
       json<{ id: string }>(r),
     ),
+
+  sheetAnnotations: (sheetId: string, signal?: AbortSignal) =>
+    fetch(`${API_URL}/sheets/${sheetId}/annotations`, { signal }).then((r) =>
+      json<Annotation[]>(r),
+    ),
+
+  assetContext: (assetId: string, signal?: AbortSignal) =>
+    fetch(`${API_URL}/assets/${assetId}/context`, { signal }).then((r) =>
+      json<AssetContext>(r),
+    ),
+
+  annotation: (annotationId: string, signal?: AbortSignal) =>
+    fetch(`${API_URL}/annotations/${annotationId}`, { signal }).then((r) =>
+      json<AnnotationContext>(r),
+    ),
+
+  search: (projectId: string, q: string, signal?: AbortSignal) =>
+    fetch(
+      `${API_URL}/projects/${projectId}/search?q=${encodeURIComponent(q)}&limit=20`,
+      { signal },
+    ).then((r) => json<SearchHit[]>(r)),
 
   deleteProject: (projectId: string) =>
     fetch(`${API_URL}/projects/${projectId}`, { method: "DELETE" }).then(assertOk),
