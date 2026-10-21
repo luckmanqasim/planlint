@@ -42,7 +42,8 @@ def _section_category(title_upper: str) -> str | None:
 def parse_spec_index(page) -> dict[str, Spec]:
     """Build a `code → Spec` index from a fixture/finish/material schedule drawn as
     positioned text. Category comes from the current section title, else the code's
-    prefix; a row is `<code> <description>`."""
+    prefix; a row is `<code> <description>`. Each spec records the page and row box
+    it is printed at, so a code on a plan can jump to its schedule row."""
     index: dict[str, Spec] = {}
     section: str | None = None
     for line in _group_lines(page.get_text("words")):
@@ -65,7 +66,15 @@ def parse_spec_index(page) -> dict[str, Spec]:
             continue
         description = " ".join(tokens[idx + 1:]).strip()
         if description:
-            index.setdefault(code, Spec(code=code, category=category, description=description))
+            box = (
+                min(w[0] for w in line), min(w[1] for w in line),
+                max(w[2] for w in line), max(w[3] for w in line),
+            )
+            index.setdefault(
+                code,
+                Spec(code=code, category=category, description=description,
+                     page_number=page.number, bbox=box),
+            )
     return index
 
 

@@ -101,3 +101,14 @@ async def test_spec_links_asset(tmp_path, fake_repo, monkeypatch):
     assert link["code"] == "F60" and link["description"] == "Hardwood Floor"
     room = next(a for a in fake_repo.assets.values() if a["type"] == "room")
     assert link["asset_id"] == room["id"]
+
+
+def test_spec_index_records_where_each_row_is_printed():
+    # so a spec tag on a plan can jump to its schedule row
+    doc, page = _spec_page([("FINISH SCHEDULE", [("F-60", "Hardwood Floor")])])
+    idx = parse_spec_index(page)
+    doc.close()
+    spec = idx["F60"]
+    x0, y0, x1, y1 = spec.bbox
+    assert spec.page_number == 0
+    assert x0 <= 100 and x1 > 165 and y0 < 118 < y1
