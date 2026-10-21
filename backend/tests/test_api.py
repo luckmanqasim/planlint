@@ -236,3 +236,100 @@ async def test_scale_patch_validates(client):
     document = await app.state.repo.get_document(document_id)
     assert document["manual_scale_text"] == '1/4" = 1\'-0"'
     assert document["ingested"] is False
+
+
+# ------------------------------------------------------------- link graph API
+
+
+async def _linked_project(app) -> dict:
+    """A plan sheet with a door, its tag, a glazing note and its schedule row — the
+    door's schedule width (36) disagreeing with a printed dimension (30)."""
+    from planlint.models import (
+        Annotation, AnnotationRole, AssetType, Definition, Link, LinkKind, LinkMethod,
+        MeasurementEvidence, Parameter,
+    )
+
+    repo = app.state.repo
+    await repo.create_project("proj-l", "Linked")
+    repo.documents["doc-plan"] = {"id": "doc-plan", "project_id": "proj-l", "kind": "floorplan",
+                                  "filename": "plan.pdf", "path": "plan.pdf", "ingested": True}
+    await repo.create_sheet("sheet-1", "doc-plan", 0, 612, 792, None, None, sheet_number="A1.1")
+    tag = Annotation(sheet_id="sheet-1", page_number=0, text="D3", bbox=(12, 22, 20, 30),
+                     role=AnnotationRole.OPENING_TAG, key="D3")
+    note = Annotation(sheet_id="sheet-1", page_number=0, text="TEMPERED GLAZING IN LITE",
+                      bbox=(60, 60, 160, 69), role=AnnotationRole.NOTE)
+    width = Parameter.CLEAR_WIDTH
+    door = PhysicalAsset(
+        id="asset-d3", type=AssetType.DOOR, label="D3", bbox=(10, 10, 50, 20),
+        measurements={width: 36.0},
+        evidence=[
+            MeasurementEvidence(parameter=width, value=36.0, source="schedule", confidence=0.95,
+                                chosen=True, definition_id="def-d3"),
+            MeasurementEvidence(parameter=width, value=30.0, source="dimension-grid",
+                                confidence=0.95, annotation_id=tag.id),
+        ],
+    )
+    await repo.upsert_assets("sheet-1", [door])
+    await repo.save_annotations("sheet-1", [tag, note], [None, FakeEmbedder().embed_one(note.text)])
+    row = Definition(id="def-d3", kind="door", key="D3", title="DOOR D3",
+                     fields={"FIRE RATING": "20 MIN"}, text="FIRE RATING: 20 MIN", sheet_id="sheet-1")
+    await repo.save_definitions("doc-plan", [row])
+    await repo.save_links([
+        Link(source_id=tag.id, source_label="Annotation", target_id=door.id,
+             target_label="PhysicalAsset", kind=LinkKind.ANNOTATES, method=LinkMethod.PROXIMITY,
+             confidence=0.8, rationale="tag D3 beside it"),
+        Link(source_id=door.id, source_label="PhysicalAsset", target_id=row.id,
+             target_label="Definition", kind=LinkKind.DEFINED_BY, method=LinkMethod.KEY_MATCH,
+             confidence=0.95, rationale="tagged D3"),
+    ])
+    return {"tag": tag, "note": note, "door": door, "row": row}
+
+
+async def test_sheet_annotations_endpoint(client):
+    http, app = client
+    graph = await _linked_project(app)
+    response = await http.get("/sheets/sheet-1/annotations")
+    assert response.status_code == 200
+    by_text = {a["text"]: a for a in response.json()}
+    assert set(by_text) == {"D3", "TEMPERED GLAZING IN LITE"}
+    assert [(lk["kind"], lk["direction"], lk["node"]["id"]) for lk in by_text["D3"]["links"]] == [
+        ("ANNOTATES", "out", graph["door"].id)
+    ]
+    assert (await http.get("/sheets/sheet-nope/annotations")).status_code == 404
+
+
+async def test_asset_context_endpoint(client):
+    http, app = client
+    graph = await _linked_project(app)
+    response = await http.get(f"/assets/{graph['door'].id}/context")
+    assert response.status_code == 200
+    context = response.json()
+    defined = next(lk for lk in context["links"] if lk["kind"] == "DEFINED_BY")
+    assert (defined["node"]["title"], defined["node"]["fields"]) == ("DOOR D3", {"FIRE RATING": "20 MIN"})
+    sources = {e["source"]: e["node"]["label"] for e in context["evidence"]}
+    assert sources == {"schedule": "Definition", "dimension-grid": "Annotation"}
+    assert context["disagreements"] == ["clear_width"]
+    assert (await http.get("/assets/asset-nope/context")).status_code == 404
+
+
+async def test_annotation_endpoint(client):
+    http, app = client
+    graph = await _linked_project(app)
+    response = await http.get(f"/annotations/{graph['tag'].id}")
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["annotation"]["text"], body["annotation"]["sheet_number"]) == ("D3", "A1.1")
+    assert [lk["node"]["id"] for lk in body["links"]] == [graph["door"].id]
+    assert (await http.get("/annotations/ann-nope")).status_code == 404
+
+
+async def test_search_rejects_blank_query_and_returns_hits(client):
+    http, app = client
+    graph = await _linked_project(app)
+    for blank in ("", "   "):
+        assert (await http.get("/projects/proj-l/search", params={"q": blank})).status_code == 422
+    hits = (await http.get("/projects/proj-l/search", params={"q": "tempered glazing"})).json()
+    assert (hits[0]["id"], hits[0]["label"], "keyword" in hits[0]["via"]) == (graph["note"].id, "Annotation", True)
+    by_mark = (await http.get("/projects/proj-l/search", params={"q": "d3", "limit": 500})).json()
+    assert {h["id"] for h in by_mark} >= {graph["door"].id, graph["tag"].id, graph["row"].id}
+    assert (await http.get("/projects/proj-nope/search", params={"q": "x"})).status_code == 404

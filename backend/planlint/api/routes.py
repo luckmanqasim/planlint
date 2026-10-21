@@ -16,7 +16,8 @@ from sse_starlette.sse import EventSourceResponse
 
 from planlint.config import settings
 from planlint.ingest.vector_geometry import parse_scale
-from planlint.models import RunEvent
+from planlint.link.evidence import disagreements
+from planlint.models import MeasurementEvidence, RunEvent
 from planlint.verify.pipeline import run_full
 
 router = APIRouter()
@@ -186,6 +187,55 @@ async def project_results(project_id: str, request: Request, run_id: str | None 
     if not payload:
         raise HTTPException(404, "unknown project")
     return payload
+
+
+@router.get("/sheets/{sheet_id}/annotations")
+async def sheet_annotations(sheet_id: str, request: Request):
+    """A sheet's text layer: every annotation, with its links in and out."""
+    repo = _repo(request)
+    if await repo.get_sheet(sheet_id) is None:
+        raise HTTPException(404, "sheet not found")
+    return await repo.get_sheet_annotations(sheet_id)
+
+
+@router.get("/assets/{asset_id}/context")
+async def asset_context(asset_id: str, request: Request):
+    """Everything connected to one asset: its measurement evidence (with the
+    parameters whose strong sources disagree), links, detail chain and citations."""
+    context = await _repo(request).asset_context(asset_id)
+    if context is None:
+        raise HTTPException(404, "asset not found")
+    evidence = [
+        MeasurementEvidence.model_validate({k: v for k, v in e.items() if k != "node"})
+        for e in context["evidence"]
+    ]
+    context["disagreements"] = [parameter.value for parameter in disagreements(evidence)]
+    return context
+
+
+@router.get("/annotations/{annotation_id}")
+async def annotation_detail(annotation_id: str, request: Request):
+    """One piece of drawing text with everything it links to and from."""
+    context = await _repo(request).annotation_context(annotation_id)
+    if context is None:
+        raise HTTPException(404, "annotation not found")
+    return context
+
+
+@router.get("/projects/{project_id}/search")
+async def search_project(project_id: str, request: Request, q: str = "", limit: int = 20):
+    """Hybrid keyword + semantic search across a project's drawings and codebooks."""
+    _validate_project_id(project_id)
+    query = q.strip()
+    if not query:
+        raise HTTPException(422, "q must not be blank")
+    repo = _repo(request)
+    if await repo.get_project(project_id) is None:
+        raise HTTPException(404, "unknown project")
+    embedder = request.app.state.embedder
+    # ONNX inference is sync CPU-bound; keep it off the event loop.
+    embedding = await asyncio.to_thread(embedder.embed_one, query) if embedder is not None else None
+    return await repo.search(project_id, query, embedding, max(1, min(limit, 50)))
 
 
 @router.get("/documents/{document_id}/pdf")

@@ -81,6 +81,9 @@ class FakeRepository:
             "sheet_number": sheet_number, "title": title,
         }
 
+    async def get_sheet(self, sheet_id):
+        return self.sheets.get(sheet_id)
+
     async def save_references(self, document_id, references) -> None:
         by_number = {
             s["sheet_number"]: s["id"]
@@ -367,13 +370,20 @@ class FakeRepository:
             key=lambda c: c["clause_id"],
         )
 
+    def _project_of(self, row: dict) -> str | None:
+        """A node's project, as the real graph stores it (assets get theirs from
+        the sheet they sit on)."""
+        if row.get("project_id"):
+            return row["project_id"]
+        document_id = row.get("document_id") or self.sheets.get(row.get("sheet_id"), {}).get("document_id")
+        return self.documents.get(document_id, {}).get("project_id")
+
     async def search(self, project_id, q, embedding, limit=20) -> list[dict]:
         words = [w.lower() for w in q.split() if w]
         candidates: list[dict] = []
         for store in (self.annotations, self.definitions, self.specs, self.assets, self.sheets, self.clauses):
             for node_id, row in store.items():
-                project = row.get("project_id") or self.documents.get(row.get("document_id"), {}).get("project_id")
-                if project == project_id and (raw := self._raw(node_id)) is not None:
+                if self._project_of(row) == project_id and (raw := self._raw(node_id)) is not None:
                     candidates.append({"raw": raw, "row": row})
         def haystack(c):
             r = c["row"]
