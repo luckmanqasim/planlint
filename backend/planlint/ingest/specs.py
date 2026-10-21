@@ -52,13 +52,10 @@ def parse_spec_index(page) -> dict[str, Spec]:
         if "SCHEDULE" in upper and len(tokens) <= 5:  # a section title
             section = _section_category(upper)
             continue
-        code = None
+        # A definition row starts with its code; a code later in a row (a room-finish
+        # row's floor column) only references a spec defined elsewhere.
+        code = normalize_code(tokens[0]) if tokens else None
         idx = 0
-        for i, tok in enumerate(tokens):
-            c = normalize_code(tok)
-            if c:
-                code, idx = c, i
-                break
         if code is None:
             continue
         category = section or _PREFIX_CATEGORY.get(code[0])

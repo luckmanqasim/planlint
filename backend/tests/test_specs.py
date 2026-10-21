@@ -75,7 +75,7 @@ async def test_spec_links_asset(tmp_path, fake_repo, monkeypatch):
     doc.save(str(pdf))
     doc.close()
 
-    def fake_from_labels(labels):
+    def fake_from_labels(labels, primitives=()):
         return VlmPage(
             entities=[VlmEntity(entity_type=AssetType.ROOM, name="KITCHEN", box=(280, 260, 380, 340))]
         )
@@ -112,3 +112,15 @@ def test_spec_index_records_where_each_row_is_printed():
     x0, y0, x1, y1 = spec.bbox
     assert spec.page_number == 0
     assert x0 <= 100 and x1 > 165 and y0 < 118 < y1
+
+
+def test_a_code_referenced_inside_another_row_does_not_define_it():
+    # A room-finish row lists F-60 as its floor: a reference to the finish, not the
+    # finish's own row — the definition is the row that STARTS with the code.
+    doc, page = _spec_page([
+        ("ROOM FINISH SCHEDULE", [("101", "OFFICE F-60 RB-1 PT-1")]),
+        ("FINISH SCHEDULE", [("F-60", "Hardwood Floor")]),
+    ])
+    idx = parse_spec_index(page)
+    doc.close()
+    assert idx["F60"].description == "Hardwood Floor"
