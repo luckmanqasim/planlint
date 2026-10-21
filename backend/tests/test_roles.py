@@ -1,0 +1,189 @@
+"""Deterministic roles: what each piece of printed text IS. One synthetic run list per
+rule cluster — no PDF needed. The ordering matters (first match wins), so several
+tests pin a text that two rules could claim to the rule that must win."""
+
+from __future__ import annotations
+
+import pytest
+
+from planlint.ingest.sheet_type import SheetType
+from planlint.link.roles import RoleContext, build_annotations
+from planlint.link.text_layer import TextRun
+from planlint.models import AnnotationRole as R
+
+W, H = 612.0, 792.0
+ROOM = (100.0, 100.0, 300.0, 250.0)  # a space on the sheet, in PDF points
+
+
+def run(text, x, y, size=8.0, block=0, line=0):
+    return TextRun(text=text, bbox=(x, y, x + 0.5 * size * len(text), y + 1.2 * size),
+                   font_size=size, block=block, line=line)
+
+
+def ctx(**kw):
+    base = dict(page_width=W, page_height=H, registry={"A1.1": "PLAN", "A8.1": "DETAILS"})
+    base.update(kw)
+    return RoleContext(**base)
+
+
+def classify(runs, **kw):
+    return build_annotations(runs, ctx(**kw), sheet_id="sheet-1", page_number=0)
+
+
+def roles(anns):
+    return {a.text: a.role for a in anns}
+
+
+def test_title_block_number_and_scale():
+    anns = classify(
+        [run("A1.1", 520, 740, size=14, block=1), run("SCALE: 1/4\" = 1'-0\"", 60, 60, block=2)],
+        sheet_number="A1.1",
+    )
+    assert roles(anns) == {"A1.1": R.SHEET_NUMBER, "SCALE: 1/4\" = 1'-0\"": R.SCALE}
+    assert next(a for a in anns if a.role is R.SHEET_NUMBER).key == "A1.1"
+
+
+def test_inline_and_stacked_callouts_get_keys():
+    inline = run("3/A8.1", 400, 300, block=1)
+    number = run("2", 202, 400, block=2)  # bubble top half…
+    sheet = run("A8.1", 196, 411, block=3)  # …directly over its sheet number
+    anns = classify([inline, number, sheet])
+    callouts = sorted((a.key, a.refs) for a in anns if a.role is R.CALLOUT)
+    assert callouts == [("2/A8.1", ["A8.1"]), ("3/A8.1", ["A8.1"])]
+    assert len(anns) == 2  # the stacked pair is ONE annotation
+    stacked = next(a for a in anns if a.key == "2/A8.1")
+    assert stacked.bbox == (196, 400, sheet.bbox[2], sheet.bbox[3])
+
+
+def test_stacked_pair_needs_a_registry_sheet():
+    anns = classify([run("2", 202, 400, block=1), run("Z9.9", 196, 411, block=2)])
+    assert R.CALLOUT not in {a.role for a in anns}
+
+
+def test_tags_resolve_against_indexes():
+    anns = classify(
+        [run("D3", 50, 50, block=1), run("X-40", 50, 80, block=2),
+         run("3", 50, 110, block=3), run("7", 50, 140, block=4)],
+        opening_marks=frozenset({"D3"}), spec_codes=frozenset({"X40"}),
+        keynote_keys=frozenset({"3"}),
+    )
+    got = {a.text: (a.role, a.key) for a in anns}
+    assert got == {
+        "D3": (R.OPENING_TAG, "D3"),
+        "X-40": (R.SPEC_TAG, "X40"),
+        "3": (R.KEYNOTE_TAG, "3"),
+        "7": (R.OTHER, None),
+    }
+
+
+def test_tag_with_its_size_keeps_both_reads():
+    # The offline sample labels a door 'D1 36"': it is the tag AND a dimension.
+    ann = classify([run('D1 36"', 50, 50)])[0]
+    assert (ann.role, ann.key, ann.value, ann.unit) == (R.OPENING_TAG, "D1", 36.0, "in")
+
+
+def test_room_number_only_inside_space():
+    inside = classify([run("101", 180, 180)], spaces=(ROOM,))[0]
+    outside = classify([run("101", 400, 400)], spaces=(ROOM,))[0]
+    assert (inside.role, inside.key) == (R.ROOM_NUMBER, "101")
+    assert outside.role is not R.ROOM_NUMBER
+
+
+def test_room_name_inside_space():
+    ann = classify([run("TOILET", 150, 150)], spaces=(ROOM,))[0]
+    assert ann.role is R.ROOM_NAME
+
+
+@pytest.mark.parametrize(
+    ("text", "role", "value", "unit"),
+    [
+        ("3'-0\"", R.DIMENSION, 36.0, "in"),
+        ("12.5 m²", R.AREA, 12.5, "m2"),
+        ("450 SF", R.AREA, 450.0, "ft2"),
+        ("1:12", R.SLOPE, pytest.approx(0.0833, abs=1e-3), "ratio"),
+        ("T.O. SLAB EL. 100'-0\"", R.LEVEL, 1200.0, "in"),
+    ],
+)
+def test_measure_roles_carry_values(text, role, value, unit):
+    ann = classify([run(text, 40, 400)])[0]
+    assert (ann.role, ann.value, ann.unit) == (role, value, unit)
+
+
+def test_citation_short_vs_note_with_citations():
+    short, long = classify(
+        [run("ADA 404.2.3", 40, 100, block=1),
+         run("PROVIDE 18 IN CLEAR AT PULL SIDE PER ADA 404.2.4", 40, 200, block=2)]
+    )
+    assert (short.role, short.citations) == (R.CODE_CITATION, ["404.2.3"])
+    assert (long.role, long.citations) == (R.NOTE, ["404.2.4"])
+
+
+def test_general_notes_merge_numbered_items():
+    anns = classify(
+        [
+            run("GENERAL NOTES", 40, 100, size=10, block=1),
+            run("1. ALL DOORS SHALL PROVIDE", 40, 116, block=2),
+            run('32" MIN CLEAR WIDTH PER ADA 404.2.3.', 52, 126, block=3),
+            run("2. VERIFY ALL DIMENSIONS IN FIELD.", 40, 140, block=4),
+        ]
+    )
+    notes = [a for a in anns if a.role is R.NOTE]
+    assert [a.text for a in notes] == [
+        "GENERAL NOTES",
+        '1. ALL DOORS SHALL PROVIDE 32" MIN CLEAR WIDTH PER ADA 404.2.3.',
+        "2. VERIFY ALL DIMENSIONS IN FIELD.",
+    ]
+    assert notes[1].citations == ["404.2.3"]
+
+
+def test_prose_lines_in_one_block_merge():
+    anns = classify(
+        [run('PROVIDE 18" MIN CLEAR AT', 300, 500, block=5, line=0),
+         run("PULL SIDE OF DOOR.", 300, 510, block=5, line=1),
+         run("VERIFY IN FIELD WITH OWNER.", 300, 600, block=6)]
+    )
+    assert [a.text for a in anns] == [
+        'PROVIDE 18" MIN CLEAR AT PULL SIDE OF DOOR.',
+        "VERIFY IN FIELD WITH OWNER.",
+    ]
+
+
+def test_keynote_legend_number_and_text_on_one_baseline_form_one_item():
+    anns = classify(
+        [run("KEYNOTES", 40, 100, size=10, block=1),
+         run("3", 40, 116, block=2),
+         run("PROVIDE GRAB BARS PER ADA 604.5", 56, 116, block=3)],
+        keynote_keys=frozenset({"3"}),
+    )
+    assert [(a.role, a.text) for a in anns] == [
+        (R.NOTE, "KEYNOTES"),
+        (R.NOTE, "3 PROVIDE GRAB BARS PER ADA 604.5"),
+    ]
+
+
+def test_schedule_sheet_text_is_schedule():
+    anns = classify(
+        [run("DOOR SCHEDULE", 40, 40, size=12, block=1), run("D3", 40, 80, block=2),
+         run("HM", 120, 80, block=3)],
+        sheet_type=SheetType.SCHEDULE, titles=frozenset({"DOOR SCHEDULE"}),
+        opening_marks=frozenset({"D3"}),
+    )
+    assert roles(anns) == {"DOOR SCHEDULE": R.TITLE, "D3": R.SCHEDULE, "HM": R.SCHEDULE}
+
+
+def test_tag_lookalikes_stay_unlinked_roles():
+    anns = classify(
+        [run("HARDWARE AT D1 BY OWNER", 40, 100, block=1),
+         run("101", 500, 700, block=2),
+         run("1:50", 40, 300, block=3)],
+        opening_marks=frozenset({"D1"}),
+    )
+    got = roles(anns)
+    assert got["HARDWARE AT D1 BY OWNER"] is R.NOTE
+    assert got["101"] is R.TITLE_BLOCK  # a number in the title block, no space around it
+    assert got["1:50"] is not R.SCALE
+
+
+def test_every_annotation_carries_sheet_and_page():
+    anns = build_annotations([run("NOTE TEXT HERE", 40, 40)], ctx(), sheet_id="sheet-9", page_number=4)
+    assert (anns[0].sheet_id, anns[0].page_number) == ("sheet-9", 4)

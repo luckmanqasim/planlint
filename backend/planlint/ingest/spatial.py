@@ -9,7 +9,6 @@ Hybrid strategy per page:
 from __future__ import annotations
 
 import asyncio
-import re
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -41,6 +40,7 @@ from planlint.ingest.sheet_type import (
     title_lines_from_ocr,
 )
 from planlint.ingest.vector_geometry import classify_opening_vector
+from planlint.link.roles import AREA_ANNOT as _AREA_ANNOT
 from planlint.ingest.vlm import (
     RENDER_ZOOM,
     VlmEntity,
@@ -121,10 +121,6 @@ def _resolve_mark(
     return _resolve_callout(box, kind, labels, index)
 
 
-# A printed area annotation: a number followed by an area unit.
-_AREA_ANNOT = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(m²|m2|sqm|sq\.?\s*m|sq\.?\s*ft|ft²|ft2|SF)\b", re.IGNORECASE
-)
 _SQFT_TO_M2 = 0.09290304
 
 

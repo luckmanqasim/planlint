@@ -64,6 +64,27 @@ class VerdictType(str, Enum):
 BBox = tuple[float, float, float, float]
 
 
+class MeasurementEvidence(BaseModel):
+    """One candidate value for one asset parameter, and exactly where it came from.
+
+    Every source that produced a value is kept — not just the winner — so a reviewer
+    can see why a door is 36″, and the checker can refuse a clean verdict when two
+    strong, grounded sources disagree. `chosen` marks the value the measurement
+    precedence selected; precedence itself is unchanged."""
+
+    parameter: Parameter
+    value: float
+    # schedule | dimension-grid | label | wall-gap | raster-gap | segment |
+    # detail-grid | detail-vlm | elevation | printed-area | raster-fill | slope-label
+    source: str
+    confidence: float
+    grounded: bool = True  # printed text verified / geometry validated
+    chosen: bool = False
+    annotation_id: str | None = None  # the printed text that carried the value
+    definition_id: str | None = None  # the schedule row it was joined from
+    detail_id: str | None = None  # the detail it was harvested from
+
+
 class PhysicalAsset(BaseModel):
     """A physical object found on a sheet, with its measured parameters."""
 
@@ -76,6 +97,8 @@ class PhysicalAsset(BaseModel):
         "vector-snapped", "raster-snapped", "vlm-only", "schedule", "detail-referenced"
     ] = "vlm-only"
     measurements: dict[Parameter, float] = Field(default_factory=dict)
+    evidence: list[MeasurementEvidence] = Field(default_factory=list)
+    grid_ref: str | None = None  # column-grid location, e.g. 'B-C/1-2'
 
 
 class SheetReference(BaseModel):
@@ -105,6 +128,10 @@ class Spec(BaseModel):
     code: str  # normalized, e.g. 'X40', 'F60'
     category: str = ""  # 'fixture' | 'finish' | 'material'
     description: str = ""
+    # where the schedule row is printed, so a tag can jump to its definition
+    sheet_id: str = ""
+    page_number: int | None = None
+    bbox: BBox | None = None
 
 
 class Detail(BaseModel):
@@ -138,25 +165,130 @@ class DetailLink(BaseModel):
     kind: str = "detail"
 
 
-class MeasurementEvidence(BaseModel):
-    """One candidate value for one asset parameter, and exactly where it came from.
+# ---------------------------------------------------------------- link graph
+#
+# Every piece of printed text becomes an Annotation; everything a tag means (a
+# schedule row, a keynote, a general note) becomes a Definition; every relationship
+# between them, the physical assets, sheets, details and code clauses is a Link with
+# the method that established it and how sure we are. The link graph is context and
+# provenance — only grounded measurements and the checker ever decide compliance.
 
-    Every source that produced a value is kept — not just the winner — so a reviewer
-    can see why a door is 36″, and the checker can refuse a clean verdict when two
-    strong, grounded sources disagree. `chosen` marks the value the measurement
-    precedence selected; precedence itself is unchanged."""
 
-    parameter: Parameter
-    value: float
-    # schedule | dimension-grid | label | wall-gap | raster-gap | segment |
-    # detail-grid | detail-vlm | elevation | printed-area | raster-fill | slope-label
-    source: str
-    confidence: float
-    grounded: bool = True  # printed text verified / geometry validated
-    chosen: bool = False
-    annotation_id: str | None = None  # the printed text that carried the value
-    definition_id: str | None = None  # the schedule row it was joined from
-    detail_id: str | None = None  # the detail it was harvested from
+class AnnotationRole(str, Enum):
+    """What a piece of printed drawing text is, to an engineer reading the sheet."""
+
+    TITLE = "title"  # a drawing/view title ('FIRST FLOOR PLAN')
+    SHEET_NUMBER = "sheet_number"  # the title-block sheet number itself
+    TITLE_BLOCK = "title_block"  # project / firm / date / issue text in the title block
+    SCALE = "scale"
+    DIMENSION = "dimension"
+    AREA = "area"
+    SLOPE = "slope"
+    LEVEL = "level"  # an elevation datum ('T.O. SLAB EL. 100\'-0"')
+    ROOM_NAME = "room_name"
+    ROOM_NUMBER = "room_number"
+    OPENING_TAG = "opening_tag"  # a door/window mark keyed to a schedule ('D3')
+    SPEC_TAG = "spec_tag"  # a fixture/finish/material code ('X-40')
+    KEYNOTE_TAG = "keynote_tag"  # a numbered keynote symbol on the drawing
+    CALLOUT = "callout"  # a reference to a detail/section/elevation ('3/A8.1')
+    GRID_LABEL = "grid_label"  # a column-grid bubble ('C', '4')
+    CODE_CITATION = "code_citation"  # a short code reference ('ADA 404.2.3')
+    NOTE = "note"  # general / sheet / keynote-legend prose
+    SCHEDULE = "schedule"  # text inside a schedule table
+    LEGEND = "legend"  # symbol / abbreviation legend entries
+    REVISION = "revision"
+    OTHER = "other"
+
+
+class Annotation(BaseModel):
+    """One piece of printed text on a sheet — the unit the link graph connects. The
+    structured reads (`key`, `value`, `citations`, `refs`) are parsed from `text`
+    and never go beyond what it says."""
+
+    id: str = Field(default_factory=lambda: _new_id("ann"))
+    sheet_id: str = ""
+    page_number: int
+    text: str
+    bbox: BBox
+    role: AnnotationRole = AnnotationRole.OTHER
+    font_size: float | None = None
+    source: Literal["text-layer", "ocr"] = "text-layer"
+    role_source: Literal["rule", "ai"] = "rule"
+    confidence: float = 1.0
+    key: str | None = None  # normalized join key: mark, code, number, 'N/SHEET', grid label
+    value: float | None = None  # a parsed magnitude (dimension, area, slope)
+    unit: str | None = None  # 'in' | 'm2' | 'ratio'
+    citations: list[str] = Field(default_factory=list)  # code clause ids it cites
+    refs: list[str] = Field(default_factory=list)  # sheet numbers it mentions
+
+
+DefinitionKind = Literal[
+    "door", "window", "room", "keynote", "general_note", "fixture", "finish", "material"
+]
+
+
+class Definition(BaseModel):
+    """A keyed definition printed somewhere in the set that tags elsewhere resolve
+    to: a schedule row (door D3, room 101), a keynote (3), or a numbered general note.
+    Everything a tag on a plan *means* lives in one of these."""
+
+    id: str = Field(default_factory=lambda: _new_id("def"))
+    kind: DefinitionKind
+    key: str  # normalized join key ('D3', '101', '3')
+    title: str = ""  # 'DOOR D3', 'KEYNOTE 3', 'GENERAL NOTE 1'
+    text: str = ""  # the full printed text (a row's cells joined, a note's body)
+    fields: dict[str, str] = Field(default_factory=dict)  # schedule column → cell
+    applies_to: list[AssetType] = Field(default_factory=list)  # a general note's scope
+    citations: list[str] = Field(default_factory=list)
+    sheet_id: str = ""
+    page_number: int = 0
+    bbox: BBox | None = None
+
+
+class LinkKind(str, Enum):
+    """The closed set of link relationship types (safe to interpolate into Cypher)."""
+
+    ANNOTATES = "ANNOTATES"  # text → the asset it labels or describes
+    MEASURES = "MEASURES"  # dimension/area/slope text → the asset it grounds
+    KEYED_TO = "KEYED_TO"  # a tag → the definition it keys
+    DEFINED_BY = "DEFINED_BY"  # an asset → its own definition (via its tag)
+    APPLIES_TO = "APPLIES_TO"  # a general note / keynote → the assets it governs
+    REFERS_TO = "REFERS_TO"  # a callout / sheet mention → a sheet or detail
+    CITES = "CITES"  # text / a definition → the code clause it cites
+    CONNECTS = "CONNECTS"  # an opening → a space it opens into
+    WITHIN = "WITHIN"  # an asset → the space containing it
+    MENTIONS = "MENTIONS"  # text → an asset or definition it names explicitly
+
+
+class LinkMethod(str, Enum):
+    """How a link was established — shown to the reviewer beside every link."""
+
+    CONTAINMENT = "containment"
+    LEADER = "leader"
+    PROXIMITY = "proximity"
+    KEY_MATCH = "key-match"
+    DIMENSION_LINE = "dimension-line"
+    SCOPE = "scope"
+    GEOMETRY = "geometry"
+    REGISTRY = "registry"
+    AI = "ai"
+
+
+# The node labels a link may join (also interpolated into Cypher — closed set).
+NodeLabel = Literal["Annotation", "PhysicalAsset", "Definition", "Sheet", "Detail", "Regulation"]
+
+
+class Link(BaseModel):
+    """One typed, directed edge of the link graph, with its provenance."""
+
+    source_id: str
+    source_label: NodeLabel
+    target_id: str
+    target_label: NodeLabel
+    kind: LinkKind
+    method: LinkMethod
+    confidence: float = 1.0
+    rationale: str = ""  # why, in a sentence (AI links carry the model's stated reason)
 
 
 class RegulationClause(BaseModel):
