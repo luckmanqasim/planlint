@@ -1,5 +1,11 @@
 """Deterministic compliance checker — pure Python, the ONLY component that
-decides compliance. No LLM performs arithmetic or renders judgment here."""
+decides compliance. No LLM performs arithmetic or renders judgment here.
+
+One rule reads beyond the measured value: an asset's measurement evidence. When a
+strong, grounded rival source for the same parameter (the schedule says 36″, the
+dimension line says 30″) would produce a DIFFERENT verdict, the drawing contradicts
+itself — the checker refuses a clean call and names both sources (NEEDS_REVIEW).
+Never a silent pass on a conflicted drawing, nor a silent fail."""
 
 from __future__ import annotations
 
@@ -82,12 +88,70 @@ def _review(reason: str, measured: float | None = None, required: str | None = N
     )
 
 
+# Evidence below this confidence is a heuristic (longest segment, raster gap), not
+# a rival source worth overturning a printed value over.
+CROSS_CHECK_MIN_CONFIDENCE = 0.85
+_VERDICT_WORD = {VerdictType.COMPLIES_WITH: "complies", VerdictType.VIOLATES: "violates"}
+
+
 def check(asset: PhysicalAsset, constraint: Constraint) -> CheckResult | None:
     """Compare one asset against one constraint.
 
     Returns None when the constraint does not apply to this asset type
-    (no edge is written at all).
+    (no edge is written at all). A decisive verdict is then cross-checked against
+    the asset's rival evidence (see the module docstring).
     """
+    result = _check_measured(asset, constraint)
+    if result is None or result.verdict is VerdictType.NEEDS_REVIEW or not asset.evidence:
+        return result
+    return _cross_check(asset, constraint, result)
+
+
+def _value_str(parameter: Parameter, value: float) -> str:
+    if parameter == Parameter.AREA:
+        return f"{value:g} m²"
+    if parameter == Parameter.SLOPE:
+        return _slope_str(value)
+    return f"{value:g} in"
+
+
+def _cross_check(asset: PhysicalAsset, constraint: Constraint, result: CheckResult) -> CheckResult:
+    """NEEDS_REVIEW when any strong, grounded rival value for the constraint's
+    parameter would produce a different verdict than the chosen one."""
+    parameter = constraint.parameter
+    assert parameter is not None  # a decisive verdict always has one
+    rivals = [
+        e for e in asset.evidence
+        if e.parameter == parameter and not e.chosen and e.grounded
+        and e.confidence >= CROSS_CHECK_MIN_CONFIDENCE
+    ]
+    if not rivals:
+        return result
+    chosen = next((e for e in asset.evidence if e.parameter == parameter and e.chosen), None)
+    measured = asset.measurements[parameter]
+    for rival in rivals:
+        alternative = asset.model_copy(
+            update={"measurements": {**asset.measurements, parameter: rival.value}, "evidence": []}
+        )
+        rival_result = _check_measured(alternative, constraint)
+        if rival_result is None or rival_result.verdict not in _VERDICT_WORD:
+            continue
+        if rival_result.verdict == result.verdict:
+            continue
+        return _review(
+            f"Sources disagree on {_param_phrase(parameter)}: "
+            f"{chosen.source if chosen else 'measured'} {_value_str(parameter, measured)} "
+            f"({_VERDICT_WORD[result.verdict]}) vs {rival.source} "
+            f"{_value_str(parameter, rival.value)} ({_VERDICT_WORD[rival_result.verdict]}) — "
+            "resolve the drawing before relying on this check",
+            measured=result.measured,
+            required=result.required,
+        )
+    return result
+
+
+def _check_measured(asset: PhysicalAsset, constraint: Constraint) -> CheckResult | None:
+    """The verdict for the asset's chosen (measured) value alone."""
     if constraint.applies_to != asset.type:
         return None
 

@@ -320,3 +320,72 @@ def test_slope_without_measurement_needs_review():
     result = check(ramp_asset(grade=None), slope_constraint())
     assert result.verdict == VerdictType.NEEDS_REVIEW
     assert "slope" in result.reason.lower()
+
+
+# ---------------------------------------------- cross-source evidence rule
+#
+# When two strong, grounded sources for the measured parameter would produce
+# DIFFERENT verdicts, the drawing contradicts itself: the checker refuses a clean
+# call and says which sources disagree. Agreeing, weak, or ungrounded rivals don't
+# trigger it.
+
+from planlint.models import MeasurementEvidence  # noqa: E402
+
+CW = Parameter.CLEAR_WIDTH
+
+
+def ev(param, value, source, confidence=0.95, chosen=False, grounded=True):
+    return MeasurementEvidence(parameter=param, value=value, source=source,
+                               confidence=confidence, chosen=chosen, grounded=grounded)
+
+
+def with_evidence(measured, *evidence, type_=AssetType.DOOR, param=CW):
+    return make_asset(type_, {param: measured}).model_copy(update={"evidence": list(evidence)})
+
+
+def test_rival_evidence_that_flips_verdict_needs_review():
+    asset = with_evidence(36.0, ev(CW, 36.0, "schedule", chosen=True), ev(CW, 30.0, "dimension-grid"))
+    result = check(asset, make_constraint())  # >= 32 in
+    assert result.verdict == VerdictType.NEEDS_REVIEW
+    assert (result.measured, result.required) == (36.0, ">= 32 in")
+    assert "schedule 36 in (complies)" in result.reason
+    assert "dimension-grid 30 in (violates)" in result.reason
+
+
+def test_violating_value_with_a_complying_rival_needs_review_too():
+    asset = with_evidence(30.0, ev(CW, 30.0, "dimension-grid", chosen=True), ev(CW, 36.0, "schedule"))
+    assert check(asset, make_constraint()).verdict == VerdictType.NEEDS_REVIEW
+
+
+def test_rival_agreeing_on_verdict_keeps_verdict():
+    asset = with_evidence(36.0, ev(CW, 36.0, "schedule", chosen=True), ev(CW, 34.0, "dimension-grid"))
+    assert check(asset, make_constraint()).verdict == VerdictType.COMPLIES_WITH
+
+
+def test_weak_rival_below_floor_is_ignored():
+    asset = with_evidence(36.0, ev(CW, 36.0, "label", chosen=True), ev(CW, 30.0, "segment", confidence=0.6))
+    assert check(asset, make_constraint()).verdict == VerdictType.COMPLIES_WITH
+
+
+def test_ungrounded_rival_is_ignored():
+    asset = with_evidence(36.0, ev(CW, 36.0, "label", chosen=True), ev(CW, 30.0, "label", grounded=False))
+    assert check(asset, make_constraint()).verdict == VerdictType.COMPLIES_WITH
+
+
+def test_rival_for_another_parameter_is_ignored():
+    asset = with_evidence(
+        36.0, ev(CW, 36.0, "schedule", chosen=True), ev(Parameter.OPENING_HEIGHT, 70.0, "schedule")
+    )
+    assert check(asset, make_constraint()).verdict == VerdictType.COMPLIES_WITH
+
+
+def test_area_rivals_cross_checked():
+    area = Parameter.AREA
+    room = with_evidence(
+        12.0, ev(area, 12.0, "printed-area", 0.9, chosen=True), ev(area, 8.0, "dimension-grid", 0.9),
+        type_=AssetType.ROOM, param=area,
+    )
+    rule = make_constraint(applies_to=AssetType.ROOM, parameter=area, value=10.0, unit="m2")
+    result = check(room, rule)
+    assert result.verdict == VerdictType.NEEDS_REVIEW
+    assert "floor area" in result.reason and "8 m²" in result.reason
