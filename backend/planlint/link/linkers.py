@@ -228,22 +228,18 @@ def _segment_box(p: Primitive) -> BBox:
     return (min(p.p0[0], p.p1[0]), min(p.p0[1], p.p1[1]), max(p.p0[0], p.p1[0]), max(p.p0[1], p.p1[1]))
 
 
-def link_leaders(
-    annotations: Sequence[Annotation],
-    primitives: Sequence[Primitive],
-    assets: Sequence[PhysicalAsset],
-) -> list[Link]:
-    """A note joined to an element by a drawn leader line: a segment that starts at
-    the text, followed through at most LEADER_HOPS connected segments (stopping at a
-    branch or an arrowhead), ending on the element. Dimension text is excluded — the
-    line through it is its dimension line, not a leader."""
+def leader_tips(
+    annotations: Sequence[Annotation], primitives: Sequence[Primitive]
+) -> dict[str, list[tuple[float, float]]]:
+    """Where each annotation's drawn leaders end: a segment that leaves the text box
+    (an underline stays inside it), followed through at most LEADER_HOPS connected
+    segments, stopping at a branch or an arrowhead."""
     segments = [p for p in primitives if not p.is_curve and p.length >= 2.0]
     by_box = BoxIndex([(_segment_box(p), i) for i, p in enumerate(segments)])
     ends = BoxIndex(
         [((x - 1.0, y - 1.0, x + 1.0, y + 1.0), (i, end))
          for i, p in enumerate(segments) for end, (x, y) in enumerate((p.p0, p.p1))]
     )
-    targets = BoxIndex([(_inflate(a.bbox, LEADER_TARGET_PAD_PT), a) for a in assets])
 
     def walk(start: int, end: int) -> tuple[float, float]:
         current = start
@@ -259,24 +255,39 @@ def link_leaders(
             point = segments[current].p1 if e == 0 else segments[current].p0
         return point
 
-    links: list[Link] = []
+    tips: dict[str, list[tuple[float, float]]] = {}
     for ann in annotations:
-        if ann.role not in _LEADER_ROLES:
-            continue
         start_box = _inflate(ann.bbox, LEADER_PAD_PT)
-        found: dict[str, PhysicalAsset] = {}
         for _d, i in by_box.near(start_box, 0.0):
             p = segments[i]
             for end, point in enumerate((p.p0, p.p1)):
                 other = p.p1 if end == 0 else p.p0
                 if not _contains(start_box, point) or _contains(start_box, other):
-                    continue  # not leaving the text (an underline stays inside it)
+                    continue  # not leaving the text
                 tip = walk(i, end)
-                if _contains(_inflate(ann.bbox, LEADER_TARGET_PAD_PT), tip):
-                    continue
-                target = _smallest(targets.containing(tip))
-                if target is not None:
-                    found[target.id] = target
+                if not _contains(_inflate(ann.bbox, LEADER_TARGET_PAD_PT), tip):
+                    tips.setdefault(ann.id, []).append(tip)
+    return tips
+
+
+def link_leaders(
+    annotations: Sequence[Annotation],
+    primitives: Sequence[Primitive],
+    assets: Sequence[PhysicalAsset],
+) -> list[Link]:
+    """A note joined to an element by a drawn leader line (`leader_tips`) ending on
+    the element. Dimension text is excluded — the line through it is its dimension
+    line, not a leader."""
+    eligible = {a.id: a for a in annotations if a.role in _LEADER_ROLES}
+    targets = BoxIndex([(_inflate(a.bbox, LEADER_TARGET_PAD_PT), a) for a in assets])
+    links: list[Link] = []
+    for ann_id, tips in leader_tips(list(eligible.values()), primitives).items():
+        found: dict[str, PhysicalAsset] = {}
+        for tip in tips:
+            target = _smallest(targets.containing(tip))
+            if target is not None:
+                found[target.id] = target
+        ann = eligible[ann_id]
         links += [link(ann, t, K.ANNOTATES, M.LEADER, "a leader line points to it") for t in found.values()]
     return links
 
