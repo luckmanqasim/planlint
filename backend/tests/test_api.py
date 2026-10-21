@@ -333,3 +333,17 @@ async def test_search_rejects_blank_query_and_returns_hits(client):
     by_mark = (await http.get("/projects/proj-l/search", params={"q": "d3", "limit": 500})).json()
     assert {h["id"] for h in by_mark} >= {graph["door"].id, graph["tag"].id, graph["row"].id}
     assert (await http.get("/projects/proj-nope/search", params={"q": "x"})).status_code == 404
+
+
+async def test_sample_variants(client):
+    http, app = client
+
+    def files_of(project_id):
+        return sorted(d["filename"] for d in app.state.repo.documents.values() if d["project_id"] == project_id)
+
+    door_audit = (await http.post("/projects/sample")).json()["id"]
+    assert files_of(door_audit) == ["ada_excerpt.pdf", "sample_floorplan.pdf"]
+    linked = await http.post("/projects/sample", params={"variant": "drawing-set"})
+    assert linked.status_code == 201
+    assert files_of(linked.json()["id"]) == ["ada_excerpt.pdf", "sample_drawing_set.pdf"]
+    assert (await http.post("/projects/sample", params={"variant": "nope"})).status_code == 422

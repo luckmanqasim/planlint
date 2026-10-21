@@ -60,17 +60,28 @@ async def create_project(body: CreateProject, request: Request):
     return {"id": project_id, "name": body.name}
 
 
+# variant → (bundled drawing, project name)
+_SAMPLES = {
+    "door-audit": ("sample_floorplan.pdf", "Sample: ADA door clearance audit"),
+    "drawing-set": ("sample_drawing_set.pdf", "Sample: linked drawing set"),
+}
+
+
 @router.post("/projects/sample", status_code=201)
-async def create_sample_project(request: Request):
-    """Bundled sample: vector floor plan + ADA Standards excerpt."""
+async def create_sample_project(request: Request, variant: str = "door-audit"):
+    """Bundled sample + the ADA Standards excerpt: `door-audit` (one vector plan) or
+    `drawing-set` (a multi-sheet set that exercises the link graph offline)."""
+    if variant not in _SAMPLES:
+        raise HTTPException(422, f"variant must be one of: {', '.join(_SAMPLES)}")
+    plan_name, project_name = _SAMPLES[variant]
     samples = Path(settings.planlint_samples_dir)
-    plan = samples / "sample_floorplan.pdf"
+    plan = samples / plan_name
     code = samples / "ada_excerpt.pdf"
     if not plan.exists() or not code.exists():
         raise HTTPException(500, "Sample PDFs missing — run the generators in samples/")
     repo = _repo(request)
     project_id = f"proj-{uuid.uuid4().hex[:10]}"
-    await repo.create_project(project_id, "Sample: ADA door clearance audit")
+    await repo.create_project(project_id, project_name)
     for source, kind in ((plan, "floorplan"), (code, "codebook")):
         document_id = f"doc-{uuid.uuid4().hex[:10]}"
         destination = Path(settings.planlint_data_dir) / project_id / source.name

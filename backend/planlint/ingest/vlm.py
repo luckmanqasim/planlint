@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent, BinaryContent, ModelRetry
 
 from planlint.ingest.sheet_type import SheetType
+from planlint.ingest.vector_geometry import build_wall_runs
 from planlint.models import AssetType, BBox
 
 import re
@@ -304,11 +305,73 @@ async def classify_sheet_page(image_png: bytes, model) -> SheetType:
     return result.output.sheet_type
 
 
-def detect_from_labels(labels) -> VlmPage:
+# Offline room tags and opening marks (the deterministic reader below).
+_TAG_NAME = re.compile(r"^[A-Z][A-Z .&'/-]{2,30}$")
+_TAG_NUMBER = re.compile(r"^\d{3,4}[A-Z]?$")
+_BARE_MARK = re.compile(r"^([DW])\d{1,2}[A-Z]?$")
+_CORRIDOR_NAME = re.compile(r"\b(?:CORRIDOR|HALL|HALLWAY)\b")
+_TAG_NUMBER_GAP_PT = 14.0  # the number sits directly under the name
+_MARK_HALF_PT = 20.0  # a bare tag stands in for an opening about a door's width
+_MIN_WALL_SPAN_PT = 72.0  # a run shorter than this is a door leaf, not a wall
+
+
+def _ray_to_wall(runs, orient: str, start: float, along: float, direction: int) -> float | None:
+    """The nearest wall line a ray from `start` meets, travelling along the other
+    axis (`direction` -1 / +1) at coordinate `along` — skipping door gaps (the ray
+    passes through) and free-standing short runs (door leaves)."""
+    best: float | None = None
+    for run in runs:
+        if run.orient != orient or run.intervals[-1][1] - run.intervals[0][0] < _MIN_WALL_SPAN_PT:
+            continue
+        if not any(lo <= along <= hi for lo, hi in run.intervals):
+            continue
+        ahead = run.offset < start if direction < 0 else run.offset > start
+        if ahead and (best is None or abs(run.offset - start) < abs(best - start)):
+            best = run.offset
+    return best
+
+
+def _room_tags(labels, runs) -> list[VlmEntity]:
+    """Rooms from their tags — a name line with a 3–4 digit number directly under
+    it — each bounded by the walls the tag looks out at in four directions. A tag
+    whose ray escapes (through a doorway, off the plan) is not a room we can bound."""
+    rooms: list[VlmEntity] = []
+    for name in labels:
+        text = name.text.strip()
+        if not _TAG_NAME.match(text) or sum(c.isalpha() for c in text) < 3:
+            continue
+        nx0, _ny0, nx1, ny1 = name.bbox
+        number = next(
+            (
+                n for n in labels
+                if _TAG_NUMBER.match(n.text.strip())
+                and -2.0 <= n.bbox[1] - ny1 <= _TAG_NUMBER_GAP_PT
+                and nx0 - 10.0 <= (n.bbox[0] + n.bbox[2]) / 2 <= nx1 + 10.0
+            ),
+            None,
+        )
+        if number is None:
+            continue
+        cx = (min(nx0, number.bbox[0]) + max(nx1, number.bbox[2])) / 2
+        cy = (name.bbox[1] + number.bbox[3]) / 2
+        left = _ray_to_wall(runs, "v", cx, cy, -1)
+        right = _ray_to_wall(runs, "v", cx, cy, +1)
+        top = _ray_to_wall(runs, "h", cy, cx, -1)
+        bottom = _ray_to_wall(runs, "h", cy, cx, +1)
+        if None in (left, right, top, bottom):
+            continue
+        kind = AssetType.CORRIDOR if _CORRIDOR_NAME.search(text) else AssetType.ROOM
+        rooms.append(VlmEntity(entity_type=kind, name=text, box=(left, top, right, bottom)))
+    return rooms
+
+
+def detect_from_labels(labels, primitives=()) -> VlmPage:
     """Deterministic stand-in for the VLM (PLANLINT_OFFLINE_SAMPLE=1): derives
-    entities from CAD text labels. Door labels look like 'D1 36\"'; a
-    'FIRE EXIT' label marks a fire exit. Used by tests and the offline demo
-    path — never in real deployments."""
+    entities from CAD text labels. Door labels look like 'D1 36\"'; a bare mark
+    ('D3', 'W1') is an opening at its tag; a 'FIRE EXIT' label marks a fire exit;
+    a room tag (a name over its number) is a room bounded by the walls around it
+    (`primitives`). Used by tests and the offline demo path — never in real
+    deployments."""
     entities: list[VlmEntity] = []
     references: list[VlmReference] = []
     scale_text = None
@@ -316,6 +379,7 @@ def detect_from_labels(labels) -> VlmPage:
         text = label.text.strip()
         upper = text.upper()
         ref = _REF_LABEL.match(text)
+        bare = _BARE_MARK.match(upper)
         if "SCALE" in upper:
             scale_text = text
         elif ref:
@@ -333,4 +397,16 @@ def detect_from_labels(labels) -> VlmPage:
             )
         elif upper.startswith("D") and '"' in text:
             entities.append(VlmEntity(entity_type=AssetType.DOOR, name=text, box=label.bbox))
+        elif bare:
+            cx = (label.bbox[0] + label.bbox[2]) / 2
+            cy = (label.bbox[1] + label.bbox[3]) / 2
+            entities.append(
+                VlmEntity(
+                    entity_type=AssetType.DOOR if bare.group(1) == "D" else AssetType.WINDOW,
+                    name=text, mark=text,
+                    box=(cx - _MARK_HALF_PT, cy - _MARK_HALF_PT, cx + _MARK_HALF_PT, cy + _MARK_HALF_PT),
+                )
+            )
+    if primitives:
+        entities += _room_tags(labels, build_wall_runs(list(primitives), labels))
     return VlmPage(entities=entities, references=references, scale_text=scale_text)

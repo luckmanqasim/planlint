@@ -634,7 +634,7 @@ async def ingest_floorplan(
             page_type, primitives, labels, png = await asyncio.to_thread(_analyze_page, page)
 
             if settings.planlint_offline_sample:
-                vlm_page: VlmPage = detect_from_labels(labels)
+                vlm_page: VlmPage = detect_from_labels(labels, primitives)
             else:
                 vlm_page = await detect_page(png, model)
 
