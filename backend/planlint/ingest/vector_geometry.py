@@ -610,6 +610,22 @@ def _box_distance(a: BBox, b: BBox) -> float:
     return (dx * dx + dy * dy) ** 0.5
 
 
+def nearest_dimension_label(
+    asset_box: BBox, labels: Sequence[TextLabel]
+) -> tuple[TextLabel, float] | None:
+    """The closest clean dimension label within LABEL_RADIUS_PT of an asset, and
+    its value in inches — the label itself is kept so the measurement can cite it."""
+    best: tuple[float, TextLabel, float] | None = None  # (distance, label, inches)
+    for label in labels:
+        inches = parse_dimension_label(label.text)
+        if inches is None:
+            continue
+        distance = _box_distance(asset_box, label.bbox)
+        if distance <= LABEL_RADIUS_PT and (best is None or distance < best[0]):
+            best = (distance, label, inches)
+    return (best[1], best[2]) if best is not None else None
+
+
 def measure_asset(
     asset_box: BBox,
     primitives: list[Primitive],
@@ -622,16 +638,9 @@ def measure_asset(
     (2) longest straight segment inside the box × scale. Returns
     (measurements, from_label) or None when nothing measurable exists.
     """
-    best_label: tuple[float, float] | None = None  # (distance, inches)
-    for label in labels:
-        inches = parse_dimension_label(label.text)
-        if inches is None:
-            continue
-        distance = _box_distance(asset_box, label.bbox)
-        if distance <= LABEL_RADIUS_PT and (best_label is None or distance < best_label[0]):
-            best_label = (distance, inches)
-    if best_label is not None:
-        return {Parameter.CLEAR_WIDTH: best_label[1]}, True
+    found = nearest_dimension_label(asset_box, labels)
+    if found is not None:
+        return {Parameter.CLEAR_WIDTH: found[1]}, True
 
     if scale is not None:
         search = _inflate(asset_box, SNAP_INFLATE_PT)

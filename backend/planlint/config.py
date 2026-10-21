@@ -50,6 +50,11 @@ class Settings(BaseSettings):
     retrieval_top_k: int = 8
     extraction_confidence_floor: float = 0.5
 
+    # The AI linker proposes links for drawing notes the deterministic linkers
+    # couldn't place (one text-model call per plan sheet, validated against the
+    # drawing). Real mode only; off → the rules' links alone.
+    planlint_ai_linking: bool = True
+
     # Pages per Docling conversion chunk. Docling's parse backend transiently
     # commits ~2 GB per page IN FLIGHT (all pages of one convert are held until
     # it completes), so this directly sets peak memory: 2 pages ≈ 6.5 GB peak,

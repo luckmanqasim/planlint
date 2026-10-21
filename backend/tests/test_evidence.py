@@ -59,3 +59,17 @@ def test_disagreements_flag_strong_conflicts_only():
         _ev(AREA, 12.0, "printed-area", 0.9, chosen=True),
         _ev(AREA, 12.2, "dimension-grid", 0.9),  # within tolerance
     ]) == []
+
+
+def test_label_evidence_resolves_to_its_annotation():
+    # measured before the page's annotations exist; tied to them at finalize
+    from planlint.ingest.vector_geometry import TextLabel
+
+    label = TextLabel(text='36"', bbox=(1.0, 2.0, 3.0, 4.0))
+    log = EvidenceLog()
+    log.add(CW, 36.0, "label", 0.95, label=label)
+    log.add(CW, 36.0, "wall-gap", 0.95)
+    out = log.finalize({CW: 36.0}, annotation_for=lambda lbl: "ann-7" if lbl == label else None)
+    assert [(e.source, e.annotation_id, e.chosen) for e in out] == [
+        ("label", "ann-7", True), ("wall-gap", None, False),
+    ]

@@ -14,7 +14,7 @@ unproven is simply absent, never guessed (→ NEEDS_REVIEW downstream).
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from planlint.ingest.vector_geometry import (
     _AXIS_TOL_PT,
@@ -40,13 +40,15 @@ class Dimension:
     """One printed dimension bound to its dimension line. `axis` is the measured
     direction ('h' = along x, 'v' = along y); `[lo, hi]` the span in PDF points;
     `offset` the perpendicular coord of the line; `value_in` the printed value in
-    inches, already validated against `(hi - lo) * scale`."""
+    inches, already validated against `(hi - lo) * scale`; `label` the printed text
+    itself — provenance, so it takes no part in equality."""
 
     axis: str
     lo: float
     hi: float
     offset: float
     value_in: float
+    label: TextLabel | None = field(default=None, compare=False)
 
 
 def _axis_segments(primitives: list[Primitive]) -> tuple[list[_Seg], list[_Seg]]:
@@ -88,12 +90,12 @@ def _dimension_for_label(
         perp = abs(cy - offset)
         if perp < best_perp and lo - _AXIS_TOL_PT <= cx <= hi + _AXIS_TOL_PT:
             if _matches(value, hi - lo, scale):
-                best, best_perp = Dimension("h", lo, hi, offset, value), perp
+                best, best_perp = Dimension("h", lo, hi, offset, value, label), perp
     for offset, lo, hi in verticals:  # vertical line → measures y; text left/right
         perp = abs(cx - offset)
         if perp < best_perp and lo - _AXIS_TOL_PT <= cy <= hi + _AXIS_TOL_PT:
             if _matches(value, hi - lo, scale):
-                best, best_perp = Dimension("v", lo, hi, offset, value), perp
+                best, best_perp = Dimension("v", lo, hi, offset, value, label), perp
     return best
 
 
@@ -111,13 +113,12 @@ def build_dimension_grid(
     return grid
 
 
-def measure_span(
+def best_span(
     grid: Sequence[Dimension], axis: str, lo: float, hi: float, tol: float = _SPAN_TOL_PT
-) -> float | None:
-    """Printed value (inches) of the dimension on `axis` whose span brackets
-    [lo, hi] within `tol` at both ends (tightest match wins). None when nothing
-    matches — the asset is then left unmeasured, never guessed."""
-    best: float | None = None
+) -> Dimension | None:
+    """The dimension on `axis` whose span brackets [lo, hi] within `tol` at both
+    ends (tightest match wins), with the printed label that carries it."""
+    best: Dimension | None = None
     best_err = tol * 2 + 1.0
     for d in grid:
         if d.axis != axis:
@@ -125,5 +126,15 @@ def measure_span(
         if abs(d.lo - lo) <= tol and abs(d.hi - hi) <= tol:
             err = abs(d.lo - lo) + abs(d.hi - hi)
             if err < best_err:
-                best, best_err = d.value_in, err
+                best, best_err = d, err
     return best
+
+
+def measure_span(
+    grid: Sequence[Dimension], axis: str, lo: float, hi: float, tol: float = _SPAN_TOL_PT
+) -> float | None:
+    """Printed value (inches) of the dimension on `axis` whose span brackets
+    [lo, hi] within `tol` at both ends (tightest match wins). None when nothing
+    matches — the asset is then left unmeasured, never guessed."""
+    found = best_span(grid, axis, lo, hi, tol)
+    return found.value_in if found is not None else None

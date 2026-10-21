@@ -10,8 +10,9 @@ strong, grounded sources disagree about the answer (`checker._cross_check`).
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 
+from planlint.ingest.vector_geometry import TextLabel
 from planlint.models import MeasurementEvidence, Parameter
 
 # The measurement precedence, highest first — which source a tie goes to.
@@ -28,10 +29,15 @@ _AGREE_FLOOR: dict[Parameter, float] = {Parameter.AREA: 0.25, Parameter.SLOPE: 0
 
 
 class EvidenceLog:
-    """Collects one asset's candidate values while its measurements are resolved."""
+    """Collects one asset's candidate values while its measurements are resolved.
+
+    Measurement happens before the page's annotations exist, so a value read from
+    a printed label is recorded against that label and tied to its annotation when
+    the log is finalized (`annotation_for`)."""
 
     def __init__(self) -> None:
         self._items: list[MeasurementEvidence] = []
+        self._labels: list[TextLabel | None] = []
 
     def add(
         self,
@@ -44,6 +50,7 @@ class EvidenceLog:
         annotation_id: str | None = None,
         definition_id: str | None = None,
         detail_id: str | None = None,
+        label: TextLabel | None = None,
     ) -> None:
         self._items.append(
             MeasurementEvidence(
@@ -52,15 +59,28 @@ class EvidenceLog:
                 definition_id=definition_id, detail_id=detail_id,
             )
         )
+        self._labels.append(label)
 
     def extend(self, items: Iterable[MeasurementEvidence]) -> None:
-        self._items.extend(items)
+        for item in items:
+            self._items.append(item)
+            self._labels.append(None)
 
-    def finalize(self, measurements: Mapping[Parameter, float]) -> list[MeasurementEvidence]:
-        """The collected evidence, duplicates collapsed, with `chosen` on the
-        best-ranked item whose value is the one the precedence kept."""
+    def finalize(
+        self,
+        measurements: Mapping[Parameter, float],
+        annotation_for: Callable[[TextLabel], str | None] | None = None,
+    ) -> list[MeasurementEvidence]:
+        """The collected evidence, duplicates collapsed, label-read values tied to
+        their annotation, and `chosen` on the best-ranked item whose value is the
+        one the precedence kept."""
+        resolved: list[MeasurementEvidence] = []
+        for item, label in zip(self._items, self._labels):
+            if label is not None and item.annotation_id is None and annotation_for is not None:
+                item = item.model_copy(update={"annotation_id": annotation_for(label)})
+            resolved.append(item)
         unique: dict[tuple, MeasurementEvidence] = {}
-        for item in self._items:
+        for item in resolved:
             key = (item.parameter, item.source, item.value, item.annotation_id,
                    item.definition_id, item.detail_id)
             unique.setdefault(key, item.model_copy(update={"chosen": False}))

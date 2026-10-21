@@ -1,28 +1,130 @@
 """GraphRepository: every Cypher statement in the system lives here.
 
-All writes are parameterized; relationship types are interpolated only from
-the VerdictType enum (closed set), never from user input.
+All writes are parameterized; relationship types and node labels are interpolated
+only from closed sets — the VerdictType and LinkKind enums and the NodeLabel set —
+never from user input.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any
+import re
+from collections.abc import Iterator, Sequence
+from typing import Any, get_args
 
 from neo4j import AsyncDriver
 
 from planlint.config import settings
 from planlint.models import (
+    Annotation,
     CheckResult,
     Constraint,
+    Definition,
     Detail,
     DetailLink,
+    Link,
+    LinkKind,
+    MeasurementEvidence,
+    NodeLabel,
     PhysicalAsset,
     RegulationClause,
     SheetReference,
     Spec,
     VerdictType,
 )
+
+_NODE_LABELS: frozenset[str] = frozenset(get_args(NodeLabel))
+_LINK_KINDS: list[str] = [kind.value for kind in LinkKind]
+# How a node is presented when it is the other end of a link (a NodeRef).
+_REF_LABEL_ORDER = ("Annotation", "PhysicalAsset", "Definition", "Detail", "Sheet", "Regulation")
+_BATCH = 1000  # rows per UNWIND write
+_RRF_K = 60  # reciprocal-rank-fusion constant (search)
+_LUCENE_SPECIAL = re.compile(r'([+\-!(){}\[\]^"~*?:\\/]|&&|\|\|)')
+
+
+def _node(var: str) -> str:
+    """A node's display fields (never its embedding), plus the sheet it sits on and
+    its labels — enough for the UI to name it and jump to it."""
+    return (
+        f"{var} {{.id, .title, .label, .text, .type, .role, .key, .kind, .clause_id, "
+        f".sheet_number, .number, .page_number, .page, .bbox, .document_id, .fields, "
+        f"sheet_id: coalesce({var}.sheet_id, head([(sx:Sheet)-->({var}) | sx.id])), "
+        f"labels: labels({var})}}"
+    )
+
+
+def _link_rows(var: str) -> str:
+    """Every link edge into and out of `var`, each with its far end as a node."""
+    edge = (
+        "kind: type(r), method: r.method, confidence: r.confidence, rationale: r.rationale"
+    )
+    return (
+        f"[({var})-[r]->(t) WHERE type(r) IN $kinds | {{{edge}, direction: 'out', node: {_node('t')}}}] + "
+        f"[(t)-[r]->({var}) WHERE type(r) IN $kinds | {{{edge}, direction: 'in', node: {_node('t')}}}]"
+    )
+
+
+def node_ref(raw: dict) -> dict:
+    """A graph node's projection (`_node`) as the NodeRef shape the API returns."""
+    labels = raw.get("labels") or []
+    label = next((lbl for lbl in _REF_LABEL_ORDER if lbl in labels), labels[0] if labels else "")
+    number, sheet_number = raw.get("number"), raw.get("sheet_number")
+    if label == "Annotation":
+        title, subtitle = raw.get("text") or "", raw.get("role") or "text"
+    elif label == "PhysicalAsset":
+        kind = (raw.get("type") or "element").replace("_", " ")
+        title, subtitle = raw.get("label") or kind, kind
+    elif label == "Definition":
+        title = raw.get("title") or f"{raw.get('kind') or ''} {raw.get('key') or ''}".strip()
+        subtitle = raw.get("kind") or "definition"
+    elif label == "Detail":
+        title = f"{number}/{sheet_number}" + (f" {raw['title']}" if raw.get("title") else "")
+        subtitle = "detail"
+    elif label == "Sheet":
+        title = " — ".join(x for x in (sheet_number, raw.get("title")) if x) or "sheet"
+        subtitle = "sheet"
+    else:  # Regulation
+        title = f"{raw.get('clause_id') or ''} {raw.get('title') or ''}".strip()
+        subtitle = "clause"
+    fields = raw.get("fields")
+    return {
+        "label": label,
+        "id": raw.get("id"),
+        "title": title,
+        "subtitle": subtitle,
+        "text": raw.get("text") if label in ("Definition", "Regulation") else None,
+        "role": raw.get("role"),
+        "kind": raw.get("kind"),
+        "type": raw.get("type"),
+        "key": raw.get("key"),
+        "fields": json.loads(fields) if isinstance(fields, str) else (fields or None),
+        "sheet_id": raw.get("id") if label == "Sheet" else raw.get("sheet_id"),
+        "page_number": raw.get("page") if label == "Regulation" else raw.get("page_number"),
+        "bbox": raw.get("bbox"),
+        "document_id": raw.get("document_id"),
+    }
+
+
+def _links(rows: list[dict]) -> list[dict]:
+    return [{**row, "node": node_ref(row["node"])} for row in rows]
+
+
+def _batches(rows: Sequence[dict], size: int = _BATCH) -> Iterator[list[dict]]:
+    for start in range(0, len(rows), size):
+        yield list(rows[start:start + size])
+
+
+def _lucene(query: str) -> str:
+    """A safe full-text query: each word escaped, plain words prefix-matched, plus
+    the whole phrase boosted so an exact phrase ranks first."""
+    words = [w for w in query.split() if w]
+    parts = []
+    for word in words:
+        escaped = _LUCENE_SPECIAL.sub(r"\\\1", word)
+        parts.append(f"{escaped}*" if word.isalnum() else escaped)
+    if len(words) > 1:
+        parts.insert(0, f'"{_LUCENE_SPECIAL.sub(r"\\\1", " ".join(words))}"^3')
+    return " ".join(parts)
 
 
 class GraphRepository:
@@ -41,17 +143,39 @@ class GraphRepository:
     # ------------------------------------------------------------- schema
 
     async def init_schema(self) -> None:
-        for label in ("Project", "Document", "Sheet", "PhysicalAsset", "Regulation", "Constraint", "Spec", "Detail"):
+        for label in (
+            "Project", "Document", "Sheet", "PhysicalAsset", "Regulation", "Constraint",
+            "Spec", "Detail", "Annotation", "Definition",
+        ):
             await self._run(
                 f"CREATE CONSTRAINT {label.lower()}_id IF NOT EXISTS "
                 f"FOR (n:{label}) REQUIRE n.id IS UNIQUE"
             )
+        for index, label in (
+            ("regulation_embedding", "Regulation"),
+            ("annotation_embedding", "Annotation"),
+            ("definition_embedding", "Definition"),
+        ):
+            await self._run(
+                f"CREATE VECTOR INDEX {index} IF NOT EXISTS "
+                f"FOR (n:{label}) ON (n.embedding) "
+                "OPTIONS {indexConfig: {`vector.dimensions`: $dims, "
+                "`vector.similarity_function`: 'cosine'}}",
+                dims=settings.embed_dimensions,
+            )
+        # Lookups the link graph makes by project/document, and citation matching.
+        for name, label, props in (
+            ("annotation_project", "Annotation", "n.project_id"),
+            ("annotation_document", "Annotation", "n.document_id"),
+            ("definition_project", "Definition", "n.project_id"),
+            ("definition_document", "Definition", "n.document_id"),
+            ("regulation_clause", "Regulation", "n.project_id, n.clause_id"),
+        ):
+            await self._run(f"CREATE INDEX {name} IF NOT EXISTS FOR (n:{label}) ON ({props})")
         await self._run(
-            "CREATE VECTOR INDEX regulation_embedding IF NOT EXISTS "
-            "FOR (r:Regulation) ON (r.embedding) "
-            "OPTIONS {indexConfig: {`vector.dimensions`: $dims, "
-            "`vector.similarity_function`: 'cosine'}}",
-            dims=settings.embed_dimensions,
+            "CREATE FULLTEXT INDEX planlint_text IF NOT EXISTS "
+            "FOR (n:Annotation|Definition|PhysicalAsset|Sheet|Regulation) "
+            "ON EACH [n.text, n.key, n.label, n.title, n.sheet_number, n.clause_id]"
         )
 
     # ------------------------------------------------------------ projects
@@ -69,29 +193,42 @@ class GraphRepository:
         )
         return rows[0]["p"] if rows else None
 
+    async def _delete_owned(self, labels: Sequence[str], key: str, value: str) -> None:
+        """DETACH DELETE every node of `labels` owned by a project/document (`key` is
+        project_id or document_id), in batched transactions so a large text layer
+        can't blow up one transaction."""
+        for label in labels:
+            await self._run(
+                f"MATCH (n:{label} {{{key}: $value}}) "
+                "CALL { WITH n DETACH DELETE n } IN TRANSACTIONS OF 5000 ROWS",
+                value=value,
+            )
+
     async def delete_project(self, project_id: str) -> list[str] | None:
-        """Delete a project and everything under it: documents, sheets, assets,
-        regulations, constraints, and (via DETACH) all verdict edges. Returns
-        the document file paths so the caller can clean up disk, or None if the
-        project doesn't exist."""
+        """Delete a project and everything under it: documents, sheets, assets, the
+        link graph (annotations, definitions, details, specs), regulations,
+        constraints, and (via DETACH) every verdict and link edge. Returns the
+        document file paths so the caller can clean up disk, or None if the project
+        doesn't exist."""
         rows = await self._run(
-            "MATCH (p:Project {id: $pid}) "
-            "OPTIONAL MATCH (p)-[:HAS_DOCUMENT]->(d:Document) "
-            "OPTIONAL MATCH (d)-[:HAS_SHEET]->(s:Sheet) "
-            "OPTIONAL MATCH (s)-[:CONTAINS]->(a:PhysicalAsset) "
-            "OPTIONAL MATCH (s)-[:HAS_DETAIL]->(dt:Detail) "
-            "OPTIONAL MATCH (d)-[:HAS_CLAUSE]->(r:Regulation) "
-            "OPTIONAL MATCH (r)-[:DEFINES]->(c:Constraint) "
-            "OPTIONAL MATCH (d)-[:HAS_SPEC]->(sp:Spec) "
-            "WITH p, [x IN collect(DISTINCT d) | x.path] AS paths, "
-            "collect(DISTINCT d) + collect(DISTINCT s) + collect(DISTINCT a) + collect(DISTINCT dt) "
-            "+ collect(DISTINCT r) + collect(DISTINCT c) + collect(DISTINCT sp) AS descendants "
-            "FOREACH (n IN descendants | DETACH DELETE n) "
-            "DETACH DELETE p "
-            "RETURN paths",
+            "MATCH (p:Project {id: $pid}) OPTIONAL MATCH (p)-[:HAS_DOCUMENT]->(d:Document) "
+            "RETURN p.id AS id, [x IN collect(d) | x.path] AS paths",
             pid=project_id,
         )
-        return rows[0]["paths"] if rows else None
+        if not rows:
+            return None
+        await self._run(
+            "MATCH (:Project {id: $pid})-[:HAS_DOCUMENT]->(:Document)-[:HAS_CLAUSE]->"
+            "(:Regulation)-[:DEFINES]->(c:Constraint) DETACH DELETE c",
+            pid=project_id,
+        )
+        await self._delete_owned(
+            ("Annotation", "Definition", "Spec", "Detail", "PhysicalAsset", "Sheet",
+             "Regulation", "Document"),
+            "project_id", project_id,
+        )
+        await self._run("MATCH (p:Project {id: $pid}) DETACH DELETE p", pid=project_id)
+        return rows[0]["paths"]
 
     async def list_projects(self) -> list[dict]:
         return await self._run(
@@ -134,41 +271,59 @@ class GraphRepository:
         ]
 
     async def delete_document(self, document_id: str) -> dict | None:
-        """Delete one document and its subtree. A floorplan owns sheets/assets,
-        a codebook owns regulations/constraints; the OPTIONAL MATCHes cover
-        both. DETACH DELETE also removes verdict edges touching the deleted
-        nodes, so surviving assets simply lose verdicts against a deleted
-        codebook — no orphan edges are possible. Returns {path, kind,
-        project_id} for disk cleanup, or None if the document doesn't exist."""
+        """Delete one document and its subtree. A floorplan owns sheets, assets and
+        its link graph; a codebook owns regulations/constraints. DETACH DELETE also
+        removes verdict and link edges touching the deleted nodes, so surviving
+        assets simply lose verdicts (and citation links) against a deleted codebook
+        — no orphan edges are possible. Returns {path, kind, project_id} for disk
+        cleanup, or None if the document doesn't exist."""
         rows = await self._run(
             "MATCH (d:Document {id: $id}) "
-            "OPTIONAL MATCH (d)-[:HAS_SHEET]->(s:Sheet) "
-            "OPTIONAL MATCH (s)-[:CONTAINS]->(a:PhysicalAsset) "
-            "OPTIONAL MATCH (s)-[:HAS_DETAIL]->(dt:Detail) "
-            "OPTIONAL MATCH (d)-[:HAS_CLAUSE]->(r:Regulation) "
-            "OPTIONAL MATCH (r)-[:DEFINES]->(c:Constraint) "
-            "OPTIONAL MATCH (d)-[:HAS_SPEC]->(sp:Spec) "
-            "WITH d, d.path AS path, d.kind AS kind, d.project_id AS project_id, "
-            "collect(DISTINCT s) + collect(DISTINCT a) + collect(DISTINCT dt) "
-            "+ collect(DISTINCT r) + collect(DISTINCT c) + collect(DISTINCT sp) AS descendants "
-            "FOREACH (n IN descendants | DETACH DELETE n) "
-            "DETACH DELETE d "
-            "RETURN path, kind, project_id",
+            "RETURN d.path AS path, d.kind AS kind, d.project_id AS project_id",
             id=document_id,
         )
-        return rows[0] if rows else None
+        if not rows:
+            return None
+        await self._run(
+            "MATCH (:Document {id: $id})-[:HAS_CLAUSE]->(:Regulation)-[:DEFINES]->(c:Constraint) "
+            "DETACH DELETE c",
+            id=document_id,
+        )
+        await self._run(
+            "MATCH (:Document {id: $id})-[:HAS_SHEET]->(:Sheet)-[:CONTAINS]->(a:PhysicalAsset) "
+            "DETACH DELETE a",
+            id=document_id,
+        )
+        await self._delete_owned(
+            ("Annotation", "Definition", "Spec", "Detail", "Regulation"), "document_id", document_id
+        )
+        await self._run(
+            "MATCH (:Document {id: $id})-[:HAS_SHEET]->(s:Sheet) DETACH DELETE s", id=document_id
+        )
+        await self._run("MATCH (d:Document {id: $id}) DETACH DELETE d", id=document_id)
+        return rows[0]
 
     async def set_document_manual_scale(self, document_id: str, scale_text: str) -> None:
-        """Store a user-entered scale and force re-ingestion: existing sheets, their
-        assets (with all verdict edges) and their details are removed, so the
-        re-ingest starts from a clean slate instead of orphaning the old nodes."""
+        """Store a user-entered scale and force re-ingestion: the document's sheets,
+        assets (with all verdict edges), details, annotations and parsed definitions
+        are removed first, so the re-ingest starts clean instead of orphaning or
+        duplicating them. Specs survive — they are re-MERGEd by code."""
+        await self._run(
+            "MATCH (:Document {id: $id})-[:HAS_SHEET]->(:Sheet)-[:CONTAINS]->(a:PhysicalAsset) "
+            "DETACH DELETE a",
+            id=document_id,
+        )
+        await self._delete_owned(("Annotation", "Detail"), "document_id", document_id)
+        await self._run(
+            "MATCH (n:Definition {document_id: $id}) WHERE NOT n:Spec DETACH DELETE n",
+            id=document_id,
+        )
+        await self._run(
+            "MATCH (:Document {id: $id})-[:HAS_SHEET]->(s:Sheet) DETACH DELETE s", id=document_id
+        )
         await self._run(
             "MATCH (d:Document {id: $id}) "
-            "SET d.manual_scale_text = $scale_text, d.ingested = false "
-            "WITH d OPTIONAL MATCH (d)-[:HAS_SHEET]->(s:Sheet) "
-            "OPTIONAL MATCH (s)-[:CONTAINS]->(a:PhysicalAsset) "
-            "OPTIONAL MATCH (s)-[:HAS_DETAIL]->(dt:Detail) "
-            "DETACH DELETE s, a, dt",
+            "SET d.manual_scale_text = $scale_text, d.ingested = false",
             id=document_id,
             scale_text=scale_text,
         )
@@ -201,7 +356,7 @@ class GraphRepository:
             "SET s.page_number = $page_number, s.width = $width, s.height = $height, "
             "s.scale_text = $scale_text, s.scale_in_per_point = $scale_in_per_point, "
             "s.sheet_number = $sheet_number, s.title = $title, "
-            "s.project_id = d.project_id",
+            "s.project_id = d.project_id, s.document_id = d.id",
             document_id=document_id,
             id=sheet_id,
             page_number=page_number,
@@ -237,7 +392,8 @@ class GraphRepository:
             "MERGE (s)-[:CONTAINS]->(n:PhysicalAsset {id: a.id}) "
             "SET n.type = a.type, n.label = a.label, n.bbox = a.bbox, "
             "n.confidence = a.confidence, n.source = a.source, "
-            "n.measurements = a.measurements, n.project_id = s.project_id",
+            "n.measurements = a.measurements, n.evidence = a.evidence, "
+            "n.grid_ref = a.grid_ref, n.sheet_id = s.id, n.project_id = s.project_id",
             sheet_id=sheet_id,
             assets=[
                 {
@@ -250,6 +406,8 @@ class GraphRepository:
                     "measurements": json.dumps(
                         {k.value: v for k, v in asset.measurements.items()}
                     ),
+                    "evidence": json.dumps([e.model_dump(mode="json") for e in asset.evidence]),
+                    "grid_ref": asset.grid_ref,
                 }
                 for asset in assets
             ],
@@ -261,19 +419,27 @@ class GraphRepository:
         measurements: dict,
         source: str,
         confidence: float,
+        evidence: list[MeasurementEvidence] | None = None,
     ) -> None:
         """Overwrite an asset's measurements/provenance with a merged set (the
         caller merges locally, then writes the whole map) — used when a dimension
-        harvested from a referenced detail/section sheet enriches the asset."""
+        harvested from a referenced detail/section sheet enriches the asset. The
+        evidence list is replaced only when one is given."""
         await self._run(
             "MATCH (a:PhysicalAsset {id: $id}) "
-            "SET a.measurements = $m, a.source = $source, a.confidence = $confidence",
+            "SET a.measurements = $m, a.source = $source, a.confidence = $confidence, "
+            "a.evidence = coalesce($evidence, a.evidence)",
             id=asset_id,
             m=json.dumps(
                 {getattr(k, "value", k): v for k, v in measurements.items()}
             ),
             source=source,
             confidence=confidence,
+            evidence=(
+                json.dumps([e.model_dump(mode="json") for e in evidence])
+                if evidence is not None
+                else None
+            ),
         )
 
     async def get_assets(self, project_id: str) -> list[dict]:
@@ -286,6 +452,7 @@ class GraphRepository:
         for row in rows:
             asset = row["asset"]
             asset["measurements"] = json.loads(asset.get("measurements") or "{}")
+            asset["evidence"] = json.loads(asset.get("evidence") or "[]")
             asset["sheet_id"] = row["sheet_id"]
             out.append(asset)
         return out
@@ -306,7 +473,7 @@ class GraphRepository:
             "sheet_number: dt.sheet_number, number: dt.number}) "
             "SET n.id = dt.id, n.title = dt.title, n.bbox = dt.bbox, n.kind = dt.kind, "
             "n.measurements = dt.measurements, n.notes = dt.notes, "
-            "n.project_id = d.project_id",
+            "n.sheet_id = s.id, n.project_id = d.project_id",
             document_id=document_id,
             details=[
                 {
@@ -390,22 +557,28 @@ class GraphRepository:
         spec_index: dict[str, Spec],
         links: list[tuple[str, str]],
     ) -> None:
-        """Create the fixture/finish `Spec` nodes that assets actually reference and
-        the `SPECIFIED_BY` edges. Specs are MERGEd on (document, code) so re-runs are
-        idempotent; the edge is plain, so DETACH DELETE of either end cleans it up."""
-        pairs = sorted({(a, c) for a, c in links})
-        codes = {c for _, c in pairs}
-        specs = [spec_index[c] for c in codes if c in spec_index]
+        """Create every fixture/finish `Spec` node in the index — also labelled
+        `:Definition`, so a spec tag resolves like any other tag — and the
+        `SPECIFIED_BY` edges from the assets that carry a code. Specs are MERGEd on
+        (document, code) so re-runs are idempotent; the edge is plain, so DETACH
+        DELETE of either end cleans it up."""
         await self._run(
             "MATCH (d:Document {id: $document_id}) "
             "UNWIND $specs AS s "
             "MERGE (d)-[:HAS_SPEC]->(sp:Spec {document_id: $document_id, code: s.code}) "
-            "SET sp.id = s.id, sp.category = s.category, sp.description = s.description, "
-            "sp.project_id = d.project_id",
+            "SET sp:Definition, sp.id = s.id, sp.category = s.category, "
+            "sp.description = s.description, sp.kind = s.category, sp.key = s.code, "
+            "sp.title = s.code, sp.text = s.description, sp.sheet_id = s.sheet_id, "
+            "sp.page_number = s.page_number, sp.bbox = s.bbox, sp.project_id = d.project_id",
             document_id=document_id,
             specs=[
-                {"id": s.id, "code": s.code, "category": s.category, "description": s.description}
-                for s in specs
+                {
+                    "id": s.id, "code": s.code, "category": s.category,
+                    "description": s.description, "sheet_id": s.sheet_id,
+                    "page_number": s.page_number,
+                    "bbox": list(s.bbox) if s.bbox else None,
+                }
+                for s in spec_index.values()
             ],
         )
         await self._run(
@@ -415,8 +588,300 @@ class GraphRepository:
             "(sp:Spec {document_id: $document_id, code: p.code}) "
             "MERGE (a)-[:SPECIFIED_BY]->(sp)",
             document_id=document_id,
-            pairs=[{"asset_id": a, "code": c} for a, c in pairs],
+            pairs=[{"asset_id": a, "code": c} for a, c in sorted(set(links))],
         )
+
+    # ---------------------------------------------------------- link graph
+
+    async def save_annotations(
+        self,
+        sheet_id: str,
+        annotations: list[Annotation],
+        embeddings: Sequence[list[float] | None] | None = None,
+    ) -> None:
+        """Write a sheet's text layer — every annotation, owned by the sheet — with
+        an embedding on the prose ones (`None` leaves a row unembedded)."""
+        vectors = list(embeddings) if embeddings is not None else [None] * len(annotations)
+        rows = [
+            {
+                **ann.model_dump(mode="json", exclude={"sheet_id"}),
+                "bbox": list(ann.bbox),
+                "embedding": vector,
+            }
+            for ann, vector in zip(annotations, vectors)
+        ]
+        for batch in _batches(rows):
+            await self._run(
+                "MATCH (d:Document)-[:HAS_SHEET]->(s:Sheet {id: $sheet_id}) "
+                "UNWIND $rows AS r "
+                "MERGE (s)-[:HAS_ANNOTATION]->(a:Annotation {id: r.id}) "
+                "SET a.text = r.text, a.bbox = r.bbox, a.role = r.role, "
+                "a.font_size = r.font_size, a.source = r.source, a.role_source = r.role_source, "
+                "a.confidence = r.confidence, a.key = r.key, a.value = r.value, a.unit = r.unit, "
+                "a.citations = r.citations, a.refs = r.refs, a.page_number = r.page_number, "
+                "a.sheet_id = s.id, a.document_id = d.id, a.project_id = s.project_id "
+                "WITH a, r WHERE r.embedding IS NOT NULL "
+                "CALL db.create.setNodeVectorProperty(a, 'embedding', r.embedding)",
+                sheet_id=sheet_id,
+                rows=batch,
+            )
+
+    async def save_definitions(
+        self,
+        document_id: str,
+        definitions: list[Definition],
+        embeddings: Sequence[list[float] | None] | None = None,
+    ) -> None:
+        """Write a document's definitions (schedule rows, keynotes, general notes)."""
+        vectors = list(embeddings) if embeddings is not None else [None] * len(definitions)
+        rows = [
+            {
+                "id": d.id, "kind": d.kind, "key": d.key, "title": d.title, "text": d.text,
+                "fields": json.dumps(d.fields), "applies_to": [t.value for t in d.applies_to],
+                "citations": d.citations, "sheet_id": d.sheet_id, "page_number": d.page_number,
+                "bbox": list(d.bbox) if d.bbox else None, "embedding": vector,
+            }
+            for d, vector in zip(definitions, vectors)
+        ]
+        for batch in _batches(rows):
+            await self._run(
+                "MATCH (d:Document {id: $document_id}) "
+                "UNWIND $rows AS r "
+                "MERGE (d)-[:HAS_DEFINITION]->(n:Definition {id: r.id}) "
+                "SET n.kind = r.kind, n.key = r.key, n.title = r.title, n.text = r.text, "
+                "n.fields = r.fields, n.applies_to = r.applies_to, n.citations = r.citations, "
+                "n.sheet_id = r.sheet_id, n.page_number = r.page_number, n.bbox = r.bbox, "
+                "n.document_id = d.id, n.project_id = d.project_id "
+                "WITH n, r WHERE r.embedding IS NOT NULL "
+                "CALL db.create.setNodeVectorProperty(n, 'embedding', r.embedding)",
+                document_id=document_id,
+                rows=batch,
+            )
+
+    async def save_links(self, links: list[Link]) -> None:
+        """MERGE link edges, one statement per (kind, source label, target label) —
+        all three interpolated only from the closed LinkKind / NodeLabel sets."""
+        groups: dict[tuple[str, str, str], list[dict]] = {}
+        for lk in links:
+            if lk.source_label not in _NODE_LABELS or lk.target_label not in _NODE_LABELS:
+                raise ValueError(f"unknown node label in {lk!r}")
+            groups.setdefault((LinkKind(lk.kind).value, lk.source_label, lk.target_label), []).append(
+                {
+                    "source_id": lk.source_id, "target_id": lk.target_id,
+                    "method": lk.method.value, "confidence": lk.confidence,
+                    "rationale": lk.rationale,
+                }
+            )
+        for (kind, source_label, target_label), rows in groups.items():
+            for batch in _batches(rows):
+                await self._run(
+                    f"UNWIND $links AS l "
+                    f"MATCH (s:{source_label} {{id: l.source_id}}) "
+                    f"MATCH (t:{target_label} {{id: l.target_id}}) "
+                    f"MERGE (s)-[r:{kind}]->(t) "
+                    "SET r.method = l.method, r.confidence = l.confidence, r.rationale = l.rationale",
+                    links=batch,
+                )
+
+    async def link_citations(self, project_id: str) -> int:
+        """MERGE `CITES` from every annotation/definition that cites a clause id to
+        the project's regulation with exactly that clause id. Idempotent; re-run
+        each verification so a codebook added after the plan still gets linked."""
+        total = 0
+        for label in ("Annotation", "Definition"):
+            rows = await self._run(
+                f"MATCH (n:{label} {{project_id: $pid}}) WHERE size(coalesce(n.citations, [])) > 0 "
+                "UNWIND n.citations AS cid "
+                "MATCH (r:Regulation {project_id: $pid, clause_id: cid}) "
+                "MERGE (n)-[c:CITES]->(r) "
+                "SET c.method = 'key-match', c.confidence = 0.95, c.rationale = 'cites ' + cid "
+                "RETURN count(c) AS linked",
+                pid=project_id,
+            )
+            total += rows[0]["linked"] if rows else 0
+        return total
+
+    async def get_sheet_annotations(self, sheet_id: str) -> list[dict]:
+        """A sheet's text layer, each annotation with its links in and out."""
+        rows = await self._run(
+            "MATCH (:Sheet {id: $sheet_id})-[:HAS_ANNOTATION]->(a:Annotation) "
+            "RETURN a {.id, .sheet_id, .page_number, .text, .bbox, .role, .font_size, .source, "
+            ".role_source, .confidence, .key, .value, .unit, .citations, .refs} AS annotation, "
+            f"{_link_rows('a')} AS links "
+            "ORDER BY a.bbox[1], a.bbox[0]",
+            sheet_id=sheet_id,
+            kinds=_LINK_KINDS,
+        )
+        return [{**row["annotation"], "links": _links(row["links"])} for row in rows]
+
+    async def annotation_context(self, annotation_id: str) -> dict | None:
+        rows = await self._run(
+            "MATCH (s:Sheet)-[:HAS_ANNOTATION]->(a:Annotation {id: $id}) "
+            "RETURN a {.id, .sheet_id, .page_number, .text, .bbox, .role, .font_size, .source, "
+            ".role_source, .confidence, .key, .value, .unit, .citations, .refs} AS annotation, "
+            "s.sheet_number AS sheet_number, s.document_id AS document_id, "
+            f"{_link_rows('a')} AS links",
+            id=annotation_id,
+            kinds=_LINK_KINDS,
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        return {
+            "annotation": {**row["annotation"], "sheet_number": row["sheet_number"],
+                           "document_id": row["document_id"]},
+            "links": _links(row["links"]),
+        }
+
+    async def asset_context(self, asset_id: str) -> dict | None:
+        """Everything connected to one asset: its measurement evidence (each tied
+        to the node it came from), every link in and out, its detail chain and
+        sheet references, and the code clauses cited by the text and notes about it."""
+        rows = await self._run(
+            "MATCH (s:Sheet)-[:CONTAINS]->(a:PhysicalAsset {id: $id}) "
+            "RETURN a {.id, .type, .label, .bbox, .confidence, .source, .measurements, "
+            ".evidence, .grid_ref} AS asset, s.id AS sheet_id, s.sheet_number AS sheet_number, "
+            "s.document_id AS document_id, "
+            f"{_link_rows('a')} AS links, "
+            "[(a)-[r:DETAILED_BY]->(dt:Detail) | {kind: r.kind, depth: coalesce(r.depth, 0), "
+            f"node: {_node('dt')}}}] AS details, "
+            "[(a)-[r:REFERENCES]->(t:Sheet) | {kind: r.kind, detail_num: r.detail_num, "
+            f"confidence: r.confidence, node: {_node('t')}}}] AS references, "
+            "reduce(acc = [], hop IN "
+            "[(x)-[:ANNOTATES|MENTIONS|APPLIES_TO]->(a) | "
+            f"[(x)-[:CITES]->(reg:Regulation) | {{via: x.id, node: {_node('reg')}}}]] + "
+            "[(a)-[:DEFINED_BY]->(x) | "
+            f"[(x)-[:CITES]->(reg:Regulation) | {{via: x.id, node: {_node('reg')}}}]] "
+            "| acc + hop) AS citations",
+            id=asset_id,
+            kinds=_LINK_KINDS,
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        asset = row["asset"]
+        asset["measurements"] = json.loads(asset.get("measurements") or "{}")
+        evidence = json.loads(asset.pop("evidence", None) or "[]")
+        asset.update(sheet_id=row["sheet_id"], sheet_number=row["sheet_number"],
+                     document_id=row["document_id"])
+        sources = {
+            nid
+            for e in evidence
+            for nid in (e.get("annotation_id"), e.get("definition_id"), e.get("detail_id"))
+            if nid
+        }
+        nodes: dict[str, dict] = {}
+        if sources:
+            for found in await self._run(
+                "UNWIND $ids AS nid "
+                "OPTIONAL MATCH (n1:Annotation {id: nid}) "
+                "OPTIONAL MATCH (n2:Definition {id: nid}) "
+                "OPTIONAL MATCH (n3:Detail {id: nid}) "
+                "WITH coalesce(n1, n2, n3) AS n WHERE n IS NOT NULL "
+                f"RETURN {_node('n')} AS node",
+                ids=sorted(sources),
+            ):
+                nodes[found["node"]["id"]] = node_ref(found["node"])
+        seen: set[str] = set()
+        citations = []
+        for hop in row["citations"]:
+            ref = node_ref(hop["node"])
+            if ref["id"] not in seen:
+                seen.add(ref["id"])
+                citations.append({"via": hop["via"], "node": ref})
+        return {
+            "asset": asset,
+            "evidence": [
+                {
+                    **e,
+                    "node": nodes.get(e.get("annotation_id") or e.get("definition_id")
+                                      or e.get("detail_id") or ""),
+                }
+                for e in evidence
+            ],
+            "links": _links(row["links"]),
+            "details": [{**d, "node": node_ref(d["node"])} for d in row["details"]],
+            "references": [{**r, "node": node_ref(r["node"])} for r in row["references"]],
+            "citations": citations,
+        }
+
+    async def asset_search_context(self, asset_id: str) -> dict:
+        """What the link graph says about an asset, for clause retrieval: the spaces
+        it serves, its schedule row, the notes that govern it, the prose that
+        describes it — never its own label or a dimension — and the regulations
+        the drawing explicitly cites for it."""
+        rows = await self._run(
+            "MATCH (a:PhysicalAsset {id: $id}) "
+            "RETURN [(a)-[:CONNECTS|WITHIN]->(sp:PhysicalAsset) | sp.label] AS spaces, "
+            "[(a)-[:DEFINED_BY]->(d:Definition) | d.text] AS definitions, "
+            "[(d:Definition)-[:APPLIES_TO]->(a) | d.text] AS notes, "
+            "[(n:Annotation)-[:ANNOTATES]->(a) WHERE n.role IN ['note', 'code_citation'] "
+            "| n.text] AS prose, "
+            "reduce(acc = [], hop IN "
+            "[(x)-[:ANNOTATES|MENTIONS|APPLIES_TO]->(a) | [(x)-[:CITES]->(r:Regulation) | r.id]] + "
+            "[(a)-[:DEFINED_BY]->(x) | [(x)-[:CITES]->(r:Regulation) | r.id]] "
+            "| acc + hop) AS cited",
+            id=asset_id,
+        )
+        if not rows:
+            return {"terms": [], "regulation_ids": []}
+        row = rows[0]
+        terms: list[str] = []
+        for text in row["spaces"] + row["definitions"] + row["notes"] + row["prose"]:
+            text = (text or "").strip()
+            if text and text not in terms:
+                terms.append(text[:120])
+        return {"terms": terms, "regulation_ids": sorted(set(row["cited"]))}
+
+    async def clauses_by_ids(self, ids: list[str]) -> list[dict]:
+        if not ids:
+            return []
+        return [
+            row["clause"]
+            for row in await self._run(
+                "MATCH (r:Regulation) WHERE r.id IN $ids "
+                "RETURN r {.id, .clause_id, .title, .hierarchy_path, .text, .page, .bbox, "
+                ".document_id} AS clause ORDER BY r.clause_id",
+                ids=ids,
+            )
+        ]
+
+    async def search(
+        self, project_id: str, q: str, embedding: list[float] | None, limit: int = 20
+    ) -> list[dict]:
+        """Hybrid search over the whole set — assets, text, definitions, sheets and
+        clauses — fusing the full-text index with vector similarity by reciprocal
+        rank, so an exact mark ('D3') and a paraphrase ('fire rated doors') both land."""
+        ranked: list[tuple[str, list[dict]]] = []
+        query = _lucene(q)
+        if query:
+            ranked.append(
+                (
+                    "keyword",
+                    await self._run(
+                        "CALL db.index.fulltext.queryNodes('planlint_text', $lucene) "
+                        "YIELD node, score WHERE node.project_id = $pid "
+                        f"RETURN {_node('node')} AS node, score LIMIT $k",
+                        lucene=query, pid=project_id, k=limit * 3,
+                    ),
+                )
+            )
+        if embedding is not None:
+            for index in ("annotation_embedding", "definition_embedding", "regulation_embedding"):
+                ranked.append(
+                    (
+                        "semantic",
+                        await self._run(
+                            "CALL db.index.vector.queryNodes($index, $overfetch, $embedding) "
+                            "YIELD node, score WHERE node.project_id = $pid "
+                            f"RETURN {_node('node')} AS node, score "
+                            "ORDER BY score DESC LIMIT $k",
+                            index=index, overfetch=limit * 5, embedding=embedding,
+                            pid=project_id, k=limit,
+                        ),
+                    )
+                )
+        return fuse_ranked(ranked, q, limit)
 
     # ------------------------------------------------------------- clauses
 
@@ -576,7 +1041,8 @@ class GraphRepository:
     async def results_payload(self, project_id: str, run_id: str | None = None) -> dict:
         """Everything the dual-pane UI needs, in one shape. Defaults to the
         most recent run's verdicts (prior runs stay in the graph as audit
-        history, reachable by passing an explicit run_id)."""
+        history, reachable by passing an explicit run_id). The text layer is NOT
+        here — it loads per sheet — only each asset's link count."""
         projects = await self._run(
             "MATCH (p:Project {id: $pid}) RETURN p {.id, .name} AS p", pid=project_id
         )
@@ -612,14 +1078,17 @@ class GraphRepository:
             "number: dt.number, title: dt.title, bbox: dt.bbox, "
             "kind: coalesce(r.kind, dt.kind), measurements: dt.measurements, "
             "notes: dt.notes, depth: coalesce(r.depth, 0), "
-            "target_sheet_id: head([(sx:Sheet)-[:HAS_DETAIL]->(dt) | sx.id])}] AS details",
+            "target_sheet_id: head([(sx:Sheet)-[:HAS_DETAIL]->(dt) | sx.id])}] AS details, "
+            "size([(a)-[l]-() WHERE type(l) IN $kinds | l]) AS link_count",
             pid=project_id,
             run_id=run_id,
+            kinds=_LINK_KINDS,
         )
         assets_by_sheet: dict[str, list[dict]] = {}
         for row in asset_rows:
             asset = row["asset"]
             asset["measurements"] = json.loads(asset.get("measurements") or "{}")
+            asset["evidence"] = json.loads(asset.get("evidence") or "[]")
             asset.pop("embedding", None)
             asset["verdicts"] = row["verdicts"]
             asset["references"] = row["references"]
@@ -628,6 +1097,7 @@ class GraphRepository:
             for dt in details:
                 dt["measurements"] = json.loads(dt.get("measurements") or "{}")
             asset["details"] = details
+            asset["link_count"] = row["link_count"]
             assets_by_sheet.setdefault(row["sheet_id"], []).append(asset)
 
         sheets = []
@@ -643,3 +1113,43 @@ class GraphRepository:
             "sheets": sheets,
             "clauses": await self.get_clauses(project_id),
         }
+
+
+def _snippet(text: str, q: str, width: int = 140) -> str:
+    if len(text) <= width:
+        return text
+    words = [w.lower() for w in q.split() if w]
+    lower = text.lower()
+    at = min((lower.find(w) for w in words if lower.find(w) >= 0), default=0)
+    start = max(0, at - width // 3)
+    return ("…" if start else "") + text[start:start + width].strip() + "…"
+
+
+def fuse_ranked(ranked: list[tuple[str, list[dict]]], q: str, limit: int) -> list[dict]:
+    """Reciprocal-rank fusion of several ranked result lists into search hits. Each
+    row is {node: <_node projection>, ...}; a node found by several lists sums its
+    reciprocal ranks and keeps every way it was found (`via`)."""
+    scores: dict[str, float] = {}
+    nodes: dict[str, dict] = {}
+    via: dict[str, set[str]] = {}
+    for how, rows in ranked:
+        for rank, row in enumerate(rows):
+            node = row["node"]
+            nid = node.get("id")
+            if not nid:
+                continue
+            scores[nid] = scores.get(nid, 0.0) + 1.0 / (_RRF_K + rank + 1)
+            nodes.setdefault(nid, node)
+            via.setdefault(nid, set()).add(how)
+    hits = []
+    for nid in sorted(scores, key=lambda i: -scores[i])[:limit]:
+        ref = node_ref(nodes[nid])
+        hits.append(
+            {
+                **ref,
+                "snippet": _snippet(nodes[nid].get("text") or ref["title"] or "", q),
+                "score": round(scores[nid], 5),
+                "via": sorted(via[nid]),
+            }
+        )
+    return hits

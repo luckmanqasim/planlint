@@ -503,3 +503,15 @@ def test_classify_opening_repositions_onto_single_nearby_gap():
         Primitive(p0=(236.0, 100.0), p1=(340.0, 100.0)),  # gaps 100..136 and 200..236
     ]
     assert classify_opening_vector((150.0, 90.0, 186.0, 110.0), two_gaps).kind == "unknown"
+
+
+def test_nearest_dimension_label_returns_label_and_inches():
+    # the label that produced a measurement is evidence, so its identity is kept
+    from planlint.ingest.vector_geometry import nearest_dimension_label
+
+    near = TextLabel(text='30"', bbox=(140.0, 95.0, 155.0, 105.0))
+    nearer = TextLabel(text='32"', bbox=(137.0, 95.0, 150.0, 105.0))
+    note = TextLabel(text='2X12 JOISTS @ 16" OC', bbox=(100.0, 101.0, 180.0, 109.0))
+    box = (100.0, 90.0, 136.0, 100.0)
+    assert nearest_dimension_label(box, [near, nearer, note]) == (nearer, 32.0)
+    assert nearest_dimension_label(box, [note]) is None

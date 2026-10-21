@@ -248,3 +248,121 @@ async def test_results_payload_shape(repo, project_id):
     assert asset["verdicts"][0]["verdict"] == "VIOLATES"
     assert asset["verdicts"][0]["clause_id"] == "404.2.3"
     assert {c["clause_id"] for c in payload["clauses"]} == {"404", "404.2.3"}
+
+
+# ------------------------------------------------------------- link graph
+
+
+async def _seed_links(repo: GraphRepository, seeded: dict) -> dict:
+    from planlint.models import Annotation, AnnotationRole, Definition, Link, LinkKind, LinkMethod
+
+    sheet_id = await _plan_sheet(repo, seeded["doc_plan"], "A1.1")
+    asset = seeded["asset"]
+    tag = Annotation(sheet_id=sheet_id, page_number=0, text="D2", bbox=(12, 22, 20, 30),
+                     role=AnnotationRole.OPENING_TAG, key="D2")
+    note = Annotation(sheet_id=sheet_id, page_number=0, text="TEMPERED GLAZING PER ADA 404.2.3",
+                      bbox=(60, 60, 160, 69), role=AnnotationRole.NOTE, citations=["404.2.3"])
+    row = Definition(kind="door", key="D2", title="DOOR D2", text="SIZE: 2'-6\"x7'-0\"",
+                     fields={"SIZE": "2'-6\"x7'-0\""}, sheet_id=sheet_id)
+    embedder = seeded["embedder"]
+    await repo.save_annotations(sheet_id, [tag, note], [None, embedder.embed_one(note.text)])
+    await repo.save_definitions(seeded["doc_plan"], [row], [embedder.embed_one(row.text)])
+    await repo.save_links([
+        Link(source_id=tag.id, source_label="Annotation", target_id=asset.id,
+             target_label="PhysicalAsset", kind=LinkKind.ANNOTATES, method=LinkMethod.PROXIMITY,
+             confidence=0.8, rationale="tag D2 beside it"),
+        Link(source_id=tag.id, source_label="Annotation", target_id=row.id,
+             target_label="Definition", kind=LinkKind.KEYED_TO, method=LinkMethod.KEY_MATCH,
+             confidence=0.95),
+        Link(source_id=asset.id, source_label="PhysicalAsset", target_id=row.id,
+             target_label="Definition", kind=LinkKind.DEFINED_BY, method=LinkMethod.KEY_MATCH,
+             confidence=0.95),
+        Link(source_id=note.id, source_label="Annotation", target_id=asset.id,
+             target_label="PhysicalAsset", kind=LinkKind.ANNOTATES, method=LinkMethod.LEADER,
+             confidence=0.9),
+    ])
+    return {"sheet_id": sheet_id, "tag": tag, "note": note, "row": row}
+
+
+async def test_link_graph_round_trip(repo, project_id):
+    seeded = await seed_project(repo, project_id)
+    graph = await _seed_links(repo, seeded)
+
+    annotations = {a["id"]: a for a in await repo.get_sheet_annotations(graph["sheet_id"])}
+    assert set(annotations) == {graph["tag"].id, graph["note"].id}
+    tag_links = {(lk["kind"], lk["direction"], lk["node"]["label"]) for lk in annotations[graph["tag"].id]["links"]}
+    assert tag_links == {("ANNOTATES", "out", "PhysicalAsset"), ("KEYED_TO", "out", "Definition")}
+
+    context = await repo.asset_context(seeded["asset"].id)
+    assert context["asset"]["sheet_id"] == graph["sheet_id"]
+    got = {(lk["kind"], lk["direction"], lk["node"]["id"]) for lk in context["links"]}
+    assert got == {
+        ("ANNOTATES", "in", graph["tag"].id),
+        ("ANNOTATES", "in", graph["note"].id),
+        ("DEFINED_BY", "out", graph["row"].id),
+    }
+    row = next(lk["node"] for lk in context["links"] if lk["kind"] == "DEFINED_BY")
+    assert (row["title"], row["fields"]) == ("DOOR D2", {"SIZE": "2'-6\"x7'-0\""})
+
+    assert await repo.link_citations(project_id) == 1
+    context = await repo.asset_context(seeded["asset"].id)
+    assert [c["node"]["title"] for c in context["citations"]] == ["404.2.3 Clear Width"]
+    search_context = await repo.asset_search_context(seeded["asset"].id)
+    assert search_context["regulation_ids"] == [seeded["child"].id]
+    assert "TEMPERED GLAZING PER ADA 404.2.3" in search_context["terms"]
+
+
+async def test_link_citations_is_idempotent(repo, project_id):
+    seeded = await seed_project(repo, project_id)
+    graph = await _seed_links(repo, seeded)
+    await repo.link_citations(project_id)
+    await repo.link_citations(project_id)
+    rows = await repo._run(
+        "MATCH (:Annotation {id: $id})-[c:CITES]->(:Regulation) RETURN count(c) AS c",
+        id=graph["note"].id,
+    )
+    assert rows[0]["c"] == 1
+
+
+async def test_search_fuses_fulltext_and_vectors(repo, project_id):
+    seeded = await seed_project(repo, project_id)
+    graph = await _seed_links(repo, seeded)
+    by_keyword = await repo.search(project_id, "tempered glazing", None)
+    assert by_keyword[0]["id"] == graph["note"].id and by_keyword[0]["via"] == ["keyword"]
+    hybrid = await repo.search(project_id, "door clear width", seeded["embedder"].embed_one("door clear width"))
+    assert any(hit["label"] == "Regulation" for hit in hybrid)
+    assert all(hit["id"] for hit in hybrid)
+
+
+async def test_specs_are_definitions_and_all_index_specs_persist(repo, project_id):
+    from planlint.models import Spec
+
+    seeded = await seed_project(repo, project_id)
+    index = {"F60": Spec(code="F60", category="finish", description="Hardwood Floor"),
+             "X40": Spec(code="X40", category="fixture", description="Lavatory")}
+    await repo.save_specs(seeded["doc_plan"], index, [(seeded["asset"].id, "F60")])
+    rows = await repo._run(
+        "MATCH (d:Definition:Spec {document_id: $d}) RETURN d.key AS key, d.kind AS kind ORDER BY key",
+        d=seeded["doc_plan"],
+    )
+    assert [(r["key"], r["kind"]) for r in rows] == [("F60", "finish"), ("X40", "fixture")]
+
+
+async def test_manual_scale_reingest_drops_the_link_graph(repo, project_id):
+    seeded = await seed_project(repo, project_id)
+    await _seed_links(repo, seeded)
+    await repo.set_document_manual_scale(seeded["doc_plan"], '1/4" = 1\'-0"')
+    rows = await repo._run(
+        "MATCH (n) WHERE (n:Annotation OR n:Definition) AND n.document_id = $d RETURN count(n) AS c",
+        d=seeded["doc_plan"],
+    )
+    assert rows[0]["c"] == 0
+
+
+async def test_delete_project_cascades_the_link_graph(repo, project_id):
+    seeded = await seed_project(repo, project_id)
+    await _seed_links(repo, seeded)
+    await repo.link_citations(project_id)
+    await repo.delete_project(project_id)
+    orphans = await repo._run("MATCH (n {project_id: $pid}) RETURN count(n) AS c", pid=project_id)
+    assert orphans[0]["c"] == 0

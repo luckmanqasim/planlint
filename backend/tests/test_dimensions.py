@@ -53,3 +53,13 @@ def test_vertical_dimension():
     grid = build_dimension_grid([v_line], [_text('10\'-0"', 40, 160)], scale=1.0)
     assert grid == [Dimension(axis="v", lo=100.0, hi=220.0, offset=50.0, value_in=120.0)]
     assert measure_span(grid, "v", 100.0, 220.0) == 120.0
+
+
+def test_best_span_returns_the_dimension_with_its_label():
+    from planlint.ingest.dimensions import best_span
+
+    label = _text('12\'-4"', 174, 40)
+    grid = build_dimension_grid([H_LINE], [label], scale=1.0)
+    best = best_span(grid, "h", 105.0, 244.0)
+    assert best is not None and (best.value_in, best.label) == (148.0, label)
+    assert best_span(grid, "h", 300.0, 400.0) is None

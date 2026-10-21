@@ -1,9 +1,15 @@
-"""Spatial ingestion: floor plan PDF → Sheet + PhysicalAsset nodes.
+"""Spatial ingestion: floor plan PDF → Sheet + PhysicalAsset nodes, and the
+document's link graph.
 
 Hybrid strategy per page:
 - vector PDFs: deterministic geometry from PyMuPDF; the VLM only classifies,
   its boxes are snapped to the underlying vector primitives.
 - raster PDFs: pure VLM detection, flagged `vlm-only` with lower confidence.
+
+Every page — plan, schedule, elevation, detail, cover — also gets its text layer:
+each printed line classified (`link/roles.py`) and linked to what it is about
+(`link/graph.py`). Each measurement keeps the evidence behind it, so the precedence
+below is explained, not just applied.
 """
 
 from __future__ import annotations
@@ -40,7 +46,6 @@ from planlint.ingest.sheet_type import (
     title_lines_from_ocr,
 )
 from planlint.ingest.vector_geometry import classify_opening_vector
-from planlint.link.roles import AREA_ANNOT as _AREA_ANNOT
 from planlint.ingest.vlm import (
     RENDER_ZOOM,
     VlmEntity,
@@ -49,9 +54,21 @@ from planlint.ingest.vlm import (
     detect_page,
     detect_from_labels,
 )
+from planlint.link.definitions import (
+    DefinitionIndex,
+    parse_note_definitions,
+    parse_schedule_definitions,
+)
+from planlint.link.evidence import EvidenceLog
+from planlint.link.graph import DocumentLinks, PageArtifacts, annotation_lookup
+from planlint.link.grid import GridLine, detect_grid, grid_ref
+from planlint.link.roles import AREA_ANNOT as _AREA_ANNOT, RoleContext, build_annotations, norm_text
+from planlint.link.text_layer import TextRun, extract_text_runs, runs_from_labels
 from planlint.models import (
+    Annotation,
     AssetType,
     BBox,
+    Definition,
     Detail,
     DetailLink,
     Parameter,
@@ -77,6 +94,23 @@ _HARVEST_PARAMS: dict[AssetType, set[Parameter]] = {
     AssetType.WINDOW: {Parameter.CLEAR_WIDTH, Parameter.OPENING_HEIGHT},
 }
 _SQIN_TO_M2 = 0.00064516  # 1 in² in m² — for width×depth areas off the dim grid
+
+# Evidence confidence by source. Printed values (a schedule, a dimension line, a
+# label beside the element) are strong rivals for the checker's cross-source rule;
+# geometry readings (a wall gap — often the rough opening, not the clear width — a
+# raster fill, the longest segment) are recorded and shown but sit below its floor.
+_EVIDENCE_CONFIDENCE = {
+    "schedule": 0.95,
+    "dimension-grid": 0.95,
+    "label": 0.85,
+    "printed-area": 0.9,
+    "slope-label": 0.9,
+    "elevation": 0.85,
+    "wall-gap": 0.8,
+    "raster-gap": 0.8,
+    "raster-fill": 0.8,
+    "segment": 0.6,
+}
 
 
 def _extent_axis(box: BBox) -> tuple[str, float, float]:
@@ -124,18 +158,25 @@ def _resolve_mark(
 _SQFT_TO_M2 = 0.09290304
 
 
-def _printed_area_present(value_m2: float, labels: Sequence[geometry.TextLabel]) -> bool:
-    """True when the sheet actually prints an area matching `value_m2` (within
-    10%). Grounds the VLM's `floor_area_m2`: residential plans print no areas, so
-    an unmatched value is a model guess and must never become a measurement."""
+def _printed_area_label(
+    value_m2: float, labels: Sequence[geometry.TextLabel]
+) -> geometry.TextLabel | None:
+    """The label that actually prints an area matching `value_m2` (within 10%), or
+    None. Grounds the VLM's `floor_area_m2`: residential plans print no areas, so an
+    unmatched value is a model guess and must never become a measurement."""
     for label in labels:
         for num, unit in _AREA_ANNOT.findall(label.text):
             area = float(num)
             if "ft" in unit.lower() or unit.upper() == "SF":
                 area *= _SQFT_TO_M2
             if abs(area - value_m2) <= 0.1 * max(value_m2, 1.0):
-                return True
-    return False
+                return label
+    return None
+
+
+def _printed_area_present(value_m2: float, labels: Sequence[geometry.TextLabel]) -> bool:
+    return _printed_area_label(value_m2, labels) is not None
+
 
 # Sheet types with no linted geometry: recorded, but not detected. OTHER is
 # deliberately absent — an untitled drawing (a bare floor-plan PDF with no title
@@ -279,17 +320,40 @@ def _snap_raster_entities(
     return results
 
 
+def _text_layer(
+    runs: Sequence[TextRun],
+    primitives: Sequence,
+    ctx: RoleContext,
+    sheet_id: str,
+    page_number: int,
+) -> tuple[list[Annotation], list[GridLine]]:
+    """One page's annotations and column grid. Sync and CPU-bound (thousands of
+    lines on a real sheet) — call via to_thread."""
+    grid = (
+        detect_grid(runs, primitives, ctx.page_width, ctx.page_height) if primitives else []
+    )
+    if grid:
+        ctx = RoleContext(**{**ctx.__dict__, "grid_runs": {g.run_index: g.key for g in grid}})
+    return build_annotations(runs, ctx, sheet_id=sheet_id, page_number=page_number), grid
+
+
 async def ingest_floorplan(
     pdf_path: Path,
     document: dict,
     repo,
     model,
     emit: EmitFn = _noop_emit,
+    *,
+    embedder=None,
+    link_model=None,
 ) -> str | None:
-    """Ingest every page of a floor plan. Returns the detected pdf_type.
+    """Ingest every page of a floor plan, and build the document's link graph.
+    Returns the detected pdf_type.
 
     `document` is the graph row; a `manual_scale_text` property (set via the
     scale-entry API when detection fails) overrides anything on the drawing.
+    `embedder` embeds the prose of the text layer for search (None: keyword only);
+    `link_model` is the text model the AI linker proposes links with (real mode).
     """
     document_id = document["id"]
     manual_scale_text = document.get("manual_scale_text")
@@ -354,8 +418,10 @@ async def ingest_floorplan(
         # symbols legend (X-11 FIXTURE, SECTION MARKER…). The cover index is merged
         # only as a supplement for a sheet no page self-identified.
         sheet_registry: dict[str, str] = {}
+        titles_by_page: list[list[str]] = []
         for i in range(total):
             titles = await asyncio.to_thread(title_lines, doc[i])
+            titles_by_page.append(titles)
             number = await asyncio.to_thread(resolve_sheet_number, doc[i], titles, {})
             if number:
                 sheet_registry.setdefault(number, titles[0] if titles else "")
@@ -375,32 +441,127 @@ async def ingest_floorplan(
                     "reference cross-linking",
                 )
             )
+        # Every page's id and final number up front, so its text and the
+        # definitions printed on it carry the sheet they live on from the start.
+        sheet_ids = [f"sheet-{uuid.uuid4().hex[:10]}" for _ in range(total)]
+        numbers_by_page: list[str | None] = []
+        for i in range(total):
+            numbers_by_page.append(
+                await asyncio.to_thread(resolve_sheet_number, doc[i], titles_by_page[i], sheet_registry)
+            )
+        page_of_number: dict[str, int] = {}  # sheet_number → page index
+        for i, number in enumerate(numbers_by_page):
+            if number:
+                page_of_number.setdefault(number, i)
+        sheet_ids_by_number = {number: sheet_ids[i] for number, i in page_of_number.items()}
+
+        # The text layer, and what its tags mean: schedule rows (every column),
+        # keynote legends and numbered general notes, wherever they're printed.
+        runs_by_page: list[list[TextRun]] = []
+        definitions: list[Definition] = []
+        for i, st in enumerate(sheet_types):
+            try:
+                runs = await asyncio.to_thread(extract_text_runs, doc[i])
+            except Exception:
+                runs = []
+            runs_by_page.append(runs)
+            try:
+                if st is SheetType.SCHEDULE:
+                    definitions += await asyncio.to_thread(
+                        parse_schedule_definitions, doc[i], page_number=i, sheet_id=sheet_ids[i]
+                    )
+                definitions += await asyncio.to_thread(
+                    parse_note_definitions, runs, page_number=i, sheet_id=sheet_ids[i],
+                    page_width=doc[i].rect.width,
+                )
+            except Exception:  # a page whose tables/notes can't be read defines nothing
+                pass
+        definition_index = DefinitionIndex(definitions)
+        for spec in spec_index.values():
+            if spec.page_number is not None and 0 <= spec.page_number < total:
+                spec.sheet_id = sheet_ids[spec.page_number]
+        doc_links = DocumentLinks(
+            document_id, sheet_ids_by_number, definition_index,
+            {code: spec.id for code, spec in spec_index.items()},
+        )
+        opening_marks = (
+            frozenset(schedule_index) | definition_index.keys("door") | definition_index.keys("window")
+        )
+        if definitions:
+            await emit(
+                RunEvent(
+                    stage="ingest:spatial",
+                    message=f"Definitions: {len(definitions)} schedule row(s), keynote(s) "
+                    "and general note(s)",
+                )
+            )
+
         # Cross-sheet references (asset → target sheet), collected across pages and
         # persisted after every sheet exists (a target may be a later page). The
         # maps below let the harvest pass re-open a target sheet and enrich the
         # referring asset with a dimension drawn there.
         collected_references: list[SheetReference] = []
-        page_of_number: dict[str, int] = {}  # sheet_number → page index
+        reference_keys: set[tuple[str, str, str]] = set()
         asset_by_id: dict[str, PhysicalAsset] = {}  # assets that carry a reference
 
+        def add_reference(sref: SheetReference, host: PhysicalAsset) -> None:
+            key = (host.id, sref.target_sheet_number, sref.detail_num)
+            if key in reference_keys:
+                return
+            reference_keys.add(key)
+            asset_by_id[host.id] = host
+            collected_references.append(sref.model_copy(update={"source_asset_id": host.id}))
+
+        def role_context(page_index: int, page, assets: Sequence[PhysicalAsset]) -> RoleContext:
+            return RoleContext(
+                page_width=page.rect.width,
+                page_height=page.rect.height,
+                sheet_type=sheet_types[page_index],
+                sheet_number=numbers_by_page[page_index],
+                titles=frozenset(norm_text(t) for t in titles_by_page[page_index]),
+                registry=sheet_registry,
+                opening_marks=opening_marks,
+                spec_codes=frozenset(spec_index),
+                keynote_keys=definition_index.keys("keynote"),
+                spaces=tuple(a.bbox for a in assets if a.type in _SPACE_TYPES),
+            )
+
+        async def text_layer(page_index: int, page, assets, primitives, runs=None):
+            return await asyncio.to_thread(
+                _text_layer,
+                runs_by_page[page_index] if runs is None else runs,
+                primitives,
+                role_context(page_index, page, assets),
+                sheet_ids[page_index],
+                page_index,
+            )
+
         async def record_sheet(page_index, page, assets, scale_text, scale) -> None:
-            sheet_id = f"sheet-{uuid.uuid4().hex[:10]}"
-            titles = await asyncio.to_thread(title_lines, page)
-            number = await asyncio.to_thread(resolve_sheet_number, page, titles, sheet_registry)
-            if number:
-                page_of_number.setdefault(number, page_index)
+            titles = titles_by_page[page_index]
             await repo.create_sheet(
-                sheet_id=sheet_id,
+                sheet_id=sheet_ids[page_index],
                 document_id=document_id,
                 page_number=page_index,
                 width=page.rect.width,
                 height=page.rect.height,
                 scale_text=scale_text,
                 scale_in_per_point=scale,
-                sheet_number=number,
+                sheet_number=numbers_by_page[page_index],
                 title=titles[0] if titles else None,
             )
-            await repo.upsert_assets(sheet_id, assets)
+            await repo.upsert_assets(sheet_ids[page_index], assets)
+
+        async def link_page(page_index, page, assets, primitives, annotations) -> None:
+            doc_links.add_page(
+                PageArtifacts(
+                    sheet_id=sheet_ids[page_index],
+                    page_number=page_index,
+                    sheet_type=sheet_types[page_index],
+                    annotations=annotations,
+                    assets=list(assets),
+                    primitives=list(primitives),
+                )
+            )
 
         async def process_page(page_index: int) -> str:
             page = doc[page_index]
@@ -415,6 +576,8 @@ async def ingest_floorplan(
                 # a plan — its size is joined to the real plan opening by callout.
                 page_type = await asyncio.to_thread(geometry.detect_pdf_type, page)
                 await record_sheet(page_index, page, [], None, None)
+                annotations, _grid = await text_layer(page_index, page, [], [])
+                await link_page(page_index, page, [], [], annotations)
                 await emit(
                     RunEvent(
                         stage="ingest:spatial",
@@ -427,12 +590,21 @@ async def ingest_floorplan(
 
             if sheet_type in _ELEVATION_TYPES:
                 # Vertical dimensions (stair riser/tread) live here, not on plans.
-                page_type, _prim, _labels, png = await asyncio.to_thread(_analyze_page, page)
+                page_type, prims, _labels, png = await asyncio.to_thread(_analyze_page, page)
                 assets: list[PhysicalAsset] = []
                 if not settings.planlint_offline_sample and png is not None:
-                    text_layer = await asyncio.to_thread(page.get_text)
-                    assets = await detect_elevation_page(png, text_layer, model)
+                    text_layer_text = await asyncio.to_thread(page.get_text)
+                    assets = await detect_elevation_page(png, text_layer_text, model)
+                for stair in assets:
+                    log = EvidenceLog()
+                    for param, value in stair.measurements.items():
+                        log.add(param, value, "elevation", _EVIDENCE_CONFIDENCE["elevation"])
+                    stair.evidence = log.finalize(stair.measurements)
+                annotations, grid = await text_layer(page_index, page, assets, prims)
+                for stair in assets:
+                    stair.grid_ref = grid_ref(stair.bbox, grid)
                 await record_sheet(page_index, page, assets, None, None)
+                await link_page(page_index, page, assets, prims, annotations)
                 await emit(
                     RunEvent(
                         stage="ingest:spatial",
@@ -446,6 +618,8 @@ async def ingest_floorplan(
             if sheet_type in _SKIP_SHEET_TYPES:
                 page_type = await asyncio.to_thread(geometry.detect_pdf_type, page)
                 await record_sheet(page_index, page, [], None, None)
+                annotations, _grid = await text_layer(page_index, page, [], [])
+                await link_page(page_index, page, [], [], annotations)
                 await emit(
                     RunEvent(
                         stage="ingest:spatial",
@@ -484,11 +658,13 @@ async def ingest_floorplan(
             # one thread hop, then per-entity snapping in another.
             raster = None
             raster_snaps: dict[int, tuple] = {}
+            ocr_text: list[geometry.TextLabel] = []
             if page_type == "raster" and png is not None:
                 raster = await asyncio.to_thread(
                     raster_geometry.analyze_page_image, png, RENDER_ZOOM
                 )
-                labels = labels + await asyncio.to_thread(_ocr_labels, png)
+                ocr_text = await asyncio.to_thread(_ocr_labels, png)
+                labels = labels + ocr_text
                 raster_snaps = await asyncio.to_thread(
                     _snap_raster_entities, raster, vlm_page.entities
                 )
@@ -505,6 +681,7 @@ async def ingest_floorplan(
             # Vector snapping/measuring is cheap relative to parsing and
             # rasterizing; not worth a thread hop per entity.
             assets: list[PhysicalAsset] = []
+            logs: list[EvidenceLog] = []
             for index, entity in enumerate(vlm_page.entities):
                 opening_width_pt: float | None = None
                 fill_area_pt2: float | None = None
@@ -547,6 +724,7 @@ async def ingest_floorplan(
                 else:
                     bbox, source, confidence = entity.box, "vlm-only", 0.6
                 measurements: dict[Parameter, float] = {}
+                log = EvidenceLog()
 
                 # Highest-precedence opening width: the door/window schedule size,
                 # joined by the opening's callout mark (VLM-read, else the nearest
@@ -562,7 +740,18 @@ async def ingest_floorplan(
                     )
                     mark = _resolve_mark(entity.mark, bbox, kind, labels, schedule_index)
                     if mark is not None:
-                        measurements[Parameter.CLEAR_WIDTH] = round(schedule_index[mark].width_in, 1)
+                        row = definition_index.get(kind.value, mark)
+                        opening = schedule_index[mark]
+                        measurements[Parameter.CLEAR_WIDTH] = round(opening.width_in, 1)
+                        log.add(Parameter.CLEAR_WIDTH, opening.width_in, "schedule",
+                                _EVIDENCE_CONFIDENCE["schedule"],
+                                definition_id=row.id if row else None)
+                        if opening.height_in is not None:
+                            # The schedule's second size figure is the opening height.
+                            measurements[Parameter.OPENING_HEIGHT] = round(opening.height_in, 1)
+                            log.add(Parameter.OPENING_HEIGHT, opening.height_in, "schedule",
+                                    _EVIDENCE_CONFIDENCE["schedule"],
+                                    definition_id=row.id if row else None)
                         confidence = max(confidence, 0.95)
                         source = "schedule"
                         from_schedule = True
@@ -572,6 +761,15 @@ async def ingest_floorplan(
                 # hand a space the longest random line inside it (a wall, a
                 # fixture), not a real width. Skip it for spaces, and for an
                 # opening already resolved from the schedule.
+                nearby = (
+                    geometry.nearest_dimension_label(bbox, labels)
+                    if entity.entity_type not in _SPACE_TYPES
+                    else None
+                )
+                if nearby is not None:
+                    # recorded even when the schedule won: a rival printed value
+                    log.add(Parameter.CLEAR_WIDTH, nearby[1], "label",
+                            _EVIDENCE_CONFIDENCE["label"], label=nearby[0])
                 measured = (
                     None
                     if entity.entity_type in _SPACE_TYPES or from_schedule
@@ -582,22 +780,24 @@ async def ingest_floorplan(
                     measurements, from_label = measured
                     if not from_label:
                         confidence = min(confidence, 0.6)  # geometry heuristic
+                        log.add(Parameter.CLEAR_WIDTH, measurements[Parameter.CLEAR_WIDTH],
+                                "segment", _EVIDENCE_CONFIDENCE["segment"])
                     label_clear_width = from_label and Parameter.CLEAR_WIDTH in measurements
 
                 # Next-best width: a printed dimension bound to a real dimension
                 # line (validated value ≈ span × scale) outranks a bare nearby
                 # label, the wall-gap, and longest-segment geometry.
                 grid_clear_width: float | None = None
-                if (
-                    dimension_grid
-                    and entity.entity_type in _OPENING_TYPES
-                    and not from_schedule
-                ):
+                if dimension_grid and entity.entity_type in _OPENING_TYPES:
                     axis, lo, hi = _extent_axis(bbox)
-                    grid_clear_width = dimensions.measure_span(dimension_grid, axis, lo, hi)
-                    if grid_clear_width is not None:
-                        measurements[Parameter.CLEAR_WIDTH] = round(grid_clear_width, 1)
-                        confidence = max(confidence, 0.95)
+                    spanning = dimensions.best_span(dimension_grid, axis, lo, hi)
+                    if spanning is not None:
+                        log.add(Parameter.CLEAR_WIDTH, spanning.value_in, "dimension-grid",
+                                _EVIDENCE_CONFIDENCE["dimension-grid"], label=spanning.label)
+                        if not from_schedule:
+                            grid_clear_width = spanning.value_in
+                            measurements[Parameter.CLEAR_WIDTH] = round(grid_clear_width, 1)
+                            confidence = max(confidence, 0.95)
                 printed_clear_width = (
                     from_schedule or label_clear_width or grid_clear_width is not None
                 )
@@ -605,28 +805,42 @@ async def ingest_floorplan(
                     opening_result is not None
                     and opening_result.kind == "snapped"
                     and scale is not None
-                    and not printed_clear_width  # a printed dimension wins over the gap
                 ):
-                    measurements[Parameter.CLEAR_WIDTH] = round(opening_result.width_pt * scale, 1)
-                if (
-                    opening_width_pt is not None
-                    and scale is not None
-                    and Parameter.CLEAR_WIDTH not in measurements
-                ):
+                    gap_width = opening_result.width_pt * scale
+                    log.add(Parameter.CLEAR_WIDTH, gap_width, "wall-gap",
+                            _EVIDENCE_CONFIDENCE["wall-gap"])
+                    if not printed_clear_width:  # a printed dimension wins over the gap
+                        measurements[Parameter.CLEAR_WIDTH] = round(gap_width, 1)
+                if opening_width_pt is not None and scale is not None:
                     # Pixel-measured wall-gap width × drawing scale.
-                    measurements[Parameter.CLEAR_WIDTH] = round(opening_width_pt * scale, 1)
+                    log.add(Parameter.CLEAR_WIDTH, opening_width_pt * scale, "raster-gap",
+                            _EVIDENCE_CONFIDENCE["raster-gap"])
+                    if Parameter.CLEAR_WIDTH not in measurements:
+                        measurements[Parameter.CLEAR_WIDTH] = round(opening_width_pt * scale, 1)
                 # A room's area from the two bounding dimension lines (width ×
                 # depth) is deterministic — it outranks the VLM-read printed
                 # number, which it instead cross-checks.
                 grid_area_m2: float | None = None
+                width_dim = None
                 if dimension_grid and entity.entity_type in _SPACE_TYPES:
                     x0, y0, x1, y1 = bbox
-                    width = dimensions.measure_span(dimension_grid, "h", x0, x1)
-                    depth = dimensions.measure_span(dimension_grid, "v", y0, y1)
-                    if width is not None and depth is not None:
-                        grid_area_m2 = round(width * depth * _SQIN_TO_M2, 2)
+                    width_dim = dimensions.best_span(dimension_grid, "h", x0, x1)
+                    depth_dim = dimensions.best_span(dimension_grid, "v", y0, y1)
+                    if width_dim is not None and depth_dim is not None:
+                        grid_area_m2 = round(width_dim.value_in * depth_dim.value_in * _SQIN_TO_M2, 2)
+                printed_area = (
+                    _printed_area_label(entity.floor_area_m2, labels)
+                    if entity.floor_area_m2 is not None and entity.floor_area_m2 > 0
+                    else None
+                )
+                if printed_area is not None:
+                    log.add(Parameter.AREA, entity.floor_area_m2, "printed-area",
+                            _EVIDENCE_CONFIDENCE["printed-area"], label=printed_area)
                 if grid_area_m2 is not None:
                     measurements[Parameter.AREA] = grid_area_m2
+                    log.add(Parameter.AREA, grid_area_m2, "dimension-grid",
+                            _EVIDENCE_CONFIDENCE["dimension-grid"],
+                            label=width_dim.label if width_dim else None)
                     confidence = max(confidence, 0.9)
                     if entity.floor_area_m2 is not None and entity.floor_area_m2 > 0:
                         # Two independent sources: the dimensioned width×depth and
@@ -652,12 +866,14 @@ async def ingest_floorplan(
                     # layer) or the raster fill confirms it. A residential plan
                     # prints no areas, so an ungrounded number here is a model
                     # guess — dropped (→ NEEDS_REVIEW), never invented into the graph.
-                    grounded = _printed_area_present(entity.floor_area_m2, labels)
+                    grounded = printed_area is not None
                     if fill_area_pt2 is not None and scale is not None:
                         # A second, geometric source: the flood-filled interior ×
                         # scale². Agreement grounds and earns confidence;
                         # disagreement demands review.
                         computed_m2 = raster_geometry.fill_area_to_m2(fill_area_pt2, scale)
+                        log.add(Parameter.AREA, computed_m2, "raster-fill",
+                                _EVIDENCE_CONFIDENCE["raster-fill"])
                         if raster_geometry.area_agreement(entity.floor_area_m2, computed_m2):
                             grounded = True
                             confidence = max(confidence, 0.9)
@@ -682,6 +898,8 @@ async def ingest_floorplan(
                             grade = geometry.parse_slope_label(label.text)
                             if grade is not None:
                                 measurements[Parameter.SLOPE] = round(grade, 3)
+                                log.add(Parameter.SLOPE, grade, "slope-label",
+                                        _EVIDENCE_CONFIDENCE["slope-label"], label=label)
                                 break
 
                 # Every asset must carry something real: a name, a measurement,
@@ -706,6 +924,16 @@ async def ingest_floorplan(
                         measurements=measurements,
                     )
                 )
+                logs.append(log)
+
+            # The page's text layer (spaces known, so room numbers resolve), then
+            # each measurement tied to the printed text that carried it.
+            runs = runs_from_labels(ocr_text) if ocr_text and not runs_by_page[page_index] else None
+            annotations, grid = await text_layer(page_index, page, assets, primitives, runs)
+            lookup = annotation_lookup(annotations)
+            for asset, log in zip(assets, logs):
+                asset.evidence = log.finalize(asset.measurements, lookup)
+                asset.grid_ref = grid_ref(asset.bbox, grid)
 
             # Cross-sheet reference markers: the VLM classified them; ground each
             # target against the page text layer + sheet registry, then bind it to
@@ -721,10 +949,7 @@ async def ingest_floorplan(
                         continue
                     host = nearest_asset(sref.bbox, assets)
                     if host is not None:
-                        asset_by_id[host.id] = host
-                        collected_references.append(
-                            sref.model_copy(update={"source_asset_id": host.id})
-                        )
+                        add_reference(sref, host)
 
             # Spec codes (X-40, F-60) printed on the plan → link the asset each sits
             # on to its fixture/finish spec (grounded: only codes present in the index).
@@ -735,6 +960,15 @@ async def ingest_floorplan(
                         collected_specs.append((host.id, code))
 
             await record_sheet(page_index, page, assets, scale_text, scale)
+            await link_page(page_index, page, assets, primitives, annotations)
+            # Text callouts ('1/A8.1', or a bubble drafted as 1 over A8.1) are the
+            # deterministic twin of the VLM's markers — merged, so the chain below
+            # is followed even where the VLM didn't read a bubble.
+            by_id = {a.id: a for a in assets}
+            for sref in doc_links.callout_references(sheet_ids[page_index]):
+                host = by_id.get(sref.source_asset_id or "")
+                if host is not None:
+                    add_reference(sref, host)
             await emit(
                 RunEvent(
                     stage="ingest:spatial",
@@ -753,8 +987,8 @@ async def ingest_floorplan(
                 # One unreadable page (an elevation, a section, or any page the
                 # VLM can't box even after retries) must not abort the whole
                 # document — mirror the per-asset isolation in run_verification.
-                # Record the page as an empty sheet so it stays queryable, then
-                # move on.
+                # Record the page as an empty sheet so it stays queryable (its
+                # printed text is still read), then move on.
                 await emit(
                     RunEvent(
                         stage="ingest:spatial",
@@ -764,9 +998,15 @@ async def ingest_floorplan(
                     )
                 )
                 await record_sheet(page_index, doc[page_index], [], None, None)
+                try:
+                    annotations, _grid = await text_layer(page_index, doc[page_index], [], [])
+                    await link_page(page_index, doc[page_index], [], [], annotations)
+                except Exception:
+                    pass
 
         # Now that every sheet exists, wire each grounded reference to its target
         # sheet (resolved by sheet_number within this document).
+        collected_details: list[Detail] = []
         if collected_references:
             await repo.save_references(document_id, collected_references)
             await emit(
@@ -781,7 +1021,6 @@ async def ingest_floorplan(
             # in-region VLM reader — and scanned for the callouts it prints), then
             # each asset walks it, so a deep dimension (a tread two hops away, drawn
             # between stair lines) reaches the asset. Real-mode only (VLM).
-            collected_details: list[Detail] = []
             detail_links: list[DetailLink] = []
             if not settings.planlint_offline_sample:
                 seeds = [
@@ -798,17 +1037,25 @@ async def ingest_floorplan(
                     doc, model, page_of_number, sheet_registry, seeds, _HARVEST_PARAMS
                 )
                 collected_details, detail_links = chain.details, chain.links
-                for asset_id, fills in chain.fills.items():
+                for asset_id in set(chain.fills) | set(chain.evidence):
                     asset = asset_by_id.get(asset_id)
-                    if asset is None or not fills:
+                    if asset is None:
                         continue
+                    fills = chain.fills.get(asset_id, {})
                     asset.measurements.update(fills)
+                    log = EvidenceLog()
+                    log.extend(asset.evidence + chain.evidence.get(asset_id, []))
+                    asset.evidence = log.finalize(asset.measurements)
+                    if fills:
+                        asset.source = "detail-referenced"
+                        asset.confidence = max(asset.confidence, 0.9)
                     await repo.update_asset_measurements(
-                        asset.id, asset.measurements, "detail-referenced",
-                        max(asset.confidence, 0.9),
+                        asset.id, asset.measurements, asset.source, asset.confidence,
+                        evidence=asset.evidence,
                     )
             if collected_details:
                 await repo.save_details(document_id, collected_details, detail_links)
+                doc_links.add_details(collected_details)
                 await emit(
                     RunEvent(
                         stage="ingest:spatial",
@@ -817,14 +1064,50 @@ async def ingest_floorplan(
                     )
                 )
 
-        if collected_specs:
+        if spec_index:
             await repo.save_specs(document_id, spec_index, collected_specs)
-            await emit(
-                RunEvent(
-                    stage="ingest:spatial",
-                    message=f"Linked {len(set(collected_specs))} asset–spec pair(s)",
+            if collected_specs:
+                await emit(
+                    RunEvent(
+                        stage="ingest:spatial",
+                        message=f"Linked {len(set(collected_specs))} asset–spec pair(s)",
+                    )
                 )
+
+        # The link graph: document-wide links, then what the rules left to the AI
+        # linker (real mode), then everything persisted — links last.
+        doc_links.finish()
+        if (
+            link_model is not None
+            and settings.planlint_ai_linking
+            and not settings.planlint_offline_sample
+        ):
+            try:
+                added = await doc_links.ai_link(link_model)
+                if added:
+                    await emit(
+                        RunEvent(
+                            stage="ingest:spatial",
+                            message=f"AI linker: {added} grounded link(s) proposed for notes "
+                            "the rules couldn't place",
+                        )
+                    )
+            except Exception as error:  # the rules' links stand on their own
+                await emit(
+                    RunEvent(
+                        stage="ingest:spatial",
+                        message=f"AI linking skipped ({error})",
+                        level="warning",
+                    )
+                )
+        counts = await doc_links.persist(repo, embedder)
+        await emit(
+            RunEvent(
+                stage="ingest:spatial",
+                message=f"Link graph: {counts['annotations']} text item(s), "
+                f"{counts['definitions']} definition(s), {counts['links']} link(s)",
             )
+        )
     finally:
         doc.close()
     await repo.mark_ingested(document_id, pdf_type)
