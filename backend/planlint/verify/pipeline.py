@@ -50,7 +50,12 @@ async def ingest_pending_documents(
     embedder,
     vision_model,
     emit: EmitFn = _noop_emit,
+    text_model=None,
 ) -> None:
+    """Ingest every not-yet-ingested document, then re-link the drawings' code
+    citations to the project's codebooks — every run, so a codebook added (or
+    replaced) after the plans still gets linked. `text_model` drives the AI
+    linker on floor plans (real mode)."""
     for document in await repo.get_documents(project_id):
         if document.get("ingested"):
             continue
@@ -107,7 +112,17 @@ async def ingest_pending_documents(
             )
         else:
             await emit(RunEvent(stage="ingest:spatial", message=f"Reading {document['filename']}"))
-            await ingest_floorplan(path, document, repo, vision_model, emit)
+            await ingest_floorplan(
+                path, document, repo, vision_model, emit, embedder=embedder, link_model=text_model
+            )
+    cited = await repo.link_citations(project_id)
+    if cited:
+        await emit(
+            RunEvent(
+                stage="ingest:spatial",
+                message=f"Linked {cited} code citation(s) on the drawings to codebook clauses",
+            )
+        )
 
 
 async def run_verification(
@@ -129,7 +144,10 @@ async def run_verification(
             {key: value for key, value in row.items() if key not in ("sheet_id", "project_id")}
         )
         try:
-            governing = await hunt(asset, project_id, repo, embedder)
+            # What the link graph knows about this asset steers which clauses
+            # are retrieved; the checker still decides which ones apply.
+            context = await repo.asset_search_context(asset.id)
+            governing = await hunt(asset, project_id, repo, embedder, context=context)
             wrote_any = False
             saw_constraint = False
             for hit in governing:
@@ -250,7 +268,9 @@ async def run_full(
                     level="warning",
                 )
             )
-        await ingest_pending_documents(project_id, repo, embedder, vision_model, emit)
+        await ingest_pending_documents(
+            project_id, repo, embedder, vision_model, emit, text_model=text_model
+        )
         summary = await run_verification(
             project_id, repo, embedder, text_model, run_id=run_id, emit=emit
         )
