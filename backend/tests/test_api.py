@@ -379,6 +379,14 @@ async def test_search_rejects_blank_query_and_returns_hits(client):
     assert (await http.get("/projects/proj-nope/search", params={"q": "x"})).status_code == 404
 
 
+async def test_search_rejects_an_overlong_query(client):
+    http, app = client
+    await _linked_project(app)
+    response = await http.get("/projects/proj-l/search", params={"q": "glazing " * 100})
+    assert response.status_code == 422
+    assert "500" in response.json()["detail"]
+
+
 async def test_sample_variants(client):
     http, app = client
 

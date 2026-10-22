@@ -233,6 +233,9 @@ async def annotation_detail(annotation_id: str, request: Request):
     return context
 
 
+MAX_SEARCH_QUERY = 500  # characters; the palette's input stops at the same length
+
+
 @router.get("/projects/{project_id}/search")
 async def search_project(project_id: str, request: Request, q: str = "", limit: int = 20):
     """Hybrid keyword + semantic search across a project's drawings and codebooks."""
@@ -240,6 +243,8 @@ async def search_project(project_id: str, request: Request, q: str = "", limit: 
     query = q.strip()
     if not query:
         raise HTTPException(422, "q must not be blank")
+    if len(query) > MAX_SEARCH_QUERY:
+        raise HTTPException(422, f"q must be at most {MAX_SEARCH_QUERY} characters")
     repo = _repo(request)
     if await repo.get_project(project_id) is None:
         raise HTTPException(404, "unknown project")

@@ -10,7 +10,7 @@ import { useEffect, useId, useRef, useState } from "react";
 
 import { api } from "@/lib/api";
 import { nodeKindLabel } from "@/lib/links";
-import { groupHits, stepIndex } from "@/lib/palette";
+import { MAX_QUERY_LENGTH, groupHits, stepIndex } from "@/lib/palette";
 import type { NodeRef, SearchHit, Sheet } from "@/lib/types";
 
 const DEBOUNCE_MS = 180;
@@ -127,6 +127,7 @@ function Palette({ projectId, sheets, onClose, onNavigate }: Omit<Props, "open">
           aria-activedescendant={count > 0 ? `${listId}-${active}` : undefined}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
+          maxLength={MAX_QUERY_LENGTH}
           onKeyDown={onKeyDown}
           placeholder="Search rooms, door tags, notes, schedule rows, code clauses"
           className="w-full border-b border-edge bg-transparent px-4 py-3 text-sm text-ink placeholder:text-ink-dim/60 focus:outline-none"

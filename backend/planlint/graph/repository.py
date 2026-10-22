@@ -114,10 +114,16 @@ def _batches(rows: Sequence[dict], size: int = _BATCH) -> Iterator[list[dict]]:
         yield list(rows[start:start + size])
 
 
+# Distinct words a search sends to the full-text index. Lucene refuses a query of
+# more than 1024 clauses, and no search needs more than a sentence's worth of words.
+MAX_SEARCH_TERMS = 32
+
+
 def _lucene(query: str) -> str:
     """A safe full-text query: each word escaped, plain words prefix-matched, plus
-    the whole phrase boosted so an exact phrase ranks first."""
-    words = [w for w in query.split() if w]
+    the whole phrase boosted so an exact phrase ranks first — the first
+    MAX_SEARCH_TERMS distinct words, however long the input."""
+    words = list({w.casefold(): w for w in reversed(query.split())}.values())[::-1][:MAX_SEARCH_TERMS]
     parts = []
     for word in words:
         escaped = _LUCENE_SPECIAL.sub(r"\\\1", word)
