@@ -13,6 +13,7 @@ unproven is simply absent, never guessed (→ NEEDS_REVIEW downstream).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -29,6 +30,9 @@ _LINE_SEARCH_PT = 20.0
 # How closely a dimension's span must bracket an asset's extent to be attributed
 # (roughly a wall thickness of slack — face-vs-centerline, snap jitter).
 _SPAN_TOL_PT = 10.0
+# A bare millimetre figure — metric drafting prints dimensions without a unit.
+_METRIC_FIGURE = re.compile(r"^\d{3,5}$")
+_MM_PER_IN = 25.4
 
 # (offset, lo, hi) for an axis-aligned segment: offset = perpendicular coord,
 # [lo, hi] = extent along the segment's own axis.
@@ -81,6 +85,21 @@ def _dimension_for_label(
     value = parse_dimension_label(label.text)
     if value is None or value <= 0:
         return None
+    return _bind(label, float(value), horizontals, verticals, scale)
+
+
+def _bind(
+    label: TextLabel,
+    value_in: float,
+    horizontals: list[_Seg],
+    verticals: list[_Seg],
+    scale: float,
+    *,
+    spans_text: bool = False,
+) -> Dimension | None:
+    """The line nearest `label` whose length × scale validates `value_in`. With
+    `spans_text`, the line must also be at least as long as the text along it — a
+    dimension line runs past its figure."""
     x0, y0, x1, y1 = label.bbox
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
 
@@ -89,13 +108,13 @@ def _dimension_for_label(
     for offset, lo, hi in horizontals:  # horizontal line → measures x; text above/below
         perp = abs(cy - offset)
         if perp < best_perp and lo - _AXIS_TOL_PT <= cx <= hi + _AXIS_TOL_PT:
-            if _matches(value, hi - lo, scale):
-                best, best_perp = Dimension("h", lo, hi, offset, value, label), perp
+            if (not spans_text or hi - lo >= x1 - x0) and _matches(value_in, hi - lo, scale):
+                best, best_perp = Dimension("h", lo, hi, offset, value_in, label), perp
     for offset, lo, hi in verticals:  # vertical line → measures y; text left/right
         perp = abs(cx - offset)
         if perp < best_perp and lo - _AXIS_TOL_PT <= cy <= hi + _AXIS_TOL_PT:
-            if _matches(value, hi - lo, scale):
-                best, best_perp = Dimension("v", lo, hi, offset, value, label), perp
+            if (not spans_text or hi - lo >= y1 - y0) and _matches(value_in, hi - lo, scale):
+                best, best_perp = Dimension("v", lo, hi, offset, value_in, label), perp
     return best
 
 
@@ -111,6 +130,25 @@ def build_dimension_grid(
         if dim is not None:
             grid.append(dim)
     return grid
+
+
+def bind_metric_dimensions(
+    labels: Sequence[TextLabel], primitives: list[Primitive], scale: float
+) -> dict[int, float]:
+    """Bare millimetre figures ('3600') bound to their dimension line, as label index
+    → inches. With no unit printed, a bare number is a dimension only when the line it
+    sits on is that long at the sheet's scale — otherwise it may be a room number.
+    Read for the text layer's roles; measurement still keys off unit-bearing text."""
+    horizontals, verticals = _axis_segments(primitives)
+    bound: dict[int, float] = {}
+    for index, label in enumerate(labels):
+        text = label.text.strip()
+        if not _METRIC_FIGURE.match(text):
+            continue
+        dim = _bind(label, int(text) / _MM_PER_IN, horizontals, verticals, scale, spans_text=True)
+        if dim is not None:
+            bound[index] = round(dim.value_in, 2)
+    return bound
 
 
 def best_span(

@@ -89,6 +89,24 @@ def test_room_number_only_inside_space():
     assert outside.role is not R.ROOM_NUMBER
 
 
+def test_a_bare_figure_on_a_dimension_line_is_a_dimension_not_a_room_number():
+    anns = classify([run("3600", 150, 150, block=1), run("101", 180, 200, block=2)],
+                    spaces=(ROOM,), dimension_runs={0: 141.73})
+    got = {a.text: (a.role, a.value, a.unit) for a in anns}
+    assert got == {"3600": (R.DIMENSION, 141.73, "in"), "101": (R.ROOM_NUMBER, None, None)}
+
+
+def test_the_text_layer_reads_metric_dimensions_off_their_lines():
+    from planlint.ingest.spatial import _text_layer
+    from planlint.ingest.vector_geometry import Primitive
+
+    scale = 100 / 72  # 1:100
+    line = Primitive(p0=(110.0, 140.0), p1=(110.0 + 3600 / 25.4 / scale, 140.0))
+    runs = [run("3600", 150, 128, block=1), run("101", 180, 200, block=2)]
+    anns, _grid = _text_layer(runs, [line], ctx(spaces=(ROOM,)), "sheet-1", 0, scale)
+    assert roles(anns) == {"3600": R.DIMENSION, "101": R.ROOM_NUMBER}
+
+
 def test_room_name_inside_space():
     ann = classify([run("TOILET", 150, 150)], spaces=(ROOM,))[0]
     assert ann.role is R.ROOM_NAME

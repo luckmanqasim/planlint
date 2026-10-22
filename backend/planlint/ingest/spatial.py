@@ -326,14 +326,21 @@ def _text_layer(
     ctx: RoleContext,
     sheet_id: str,
     page_number: int,
+    scale: float | None = None,
 ) -> tuple[list[Annotation], list[GridLine]]:
-    """One page's annotations and column grid. Sync and CPU-bound (thousands of
-    lines on a real sheet) — call via to_thread."""
+    """One page's annotations and column grid; with the sheet's scale, bare metric
+    figures on their dimension lines read as dimensions. Sync and CPU-bound
+    (thousands of lines on a real sheet) — call via to_thread."""
     grid = (
         detect_grid(runs, primitives, ctx.page_width, ctx.page_height) if primitives else []
     )
     if grid:
         ctx = RoleContext(**{**ctx.__dict__, "grid_runs": {g.run_index: g.key for g in grid}})
+    if primitives and scale:
+        labels = [geometry.TextLabel(text=r.text, bbox=r.bbox) for r in runs]
+        bound = dimensions.bind_metric_dimensions(labels, list(primitives), scale)
+        if bound:
+            ctx = RoleContext(**{**ctx.__dict__, "dimension_runs": bound})
     return build_annotations(runs, ctx, sheet_id=sheet_id, page_number=page_number), grid
 
 
@@ -526,7 +533,7 @@ async def ingest_floorplan(
                 spaces=tuple(a.bbox for a in assets if a.type in _SPACE_TYPES),
             )
 
-        async def text_layer(page_index: int, page, assets, primitives, runs=None):
+        async def text_layer(page_index: int, page, assets, primitives, runs=None, scale=None):
             return await asyncio.to_thread(
                 _text_layer,
                 runs_by_page[page_index] if runs is None else runs,
@@ -534,6 +541,7 @@ async def ingest_floorplan(
                 role_context(page_index, page, assets),
                 sheet_ids[page_index],
                 page_index,
+                scale,
             )
 
         async def record_sheet(page_index, page, assets, scale_text, scale) -> None:
@@ -930,7 +938,7 @@ async def ingest_floorplan(
             # The page's text layer (spaces known, so room numbers resolve), then
             # each measurement tied to the printed text that carried it.
             runs = runs_from_labels(ocr_text) if ocr_text and not runs_by_page[page_index] else None
-            annotations, grid = await text_layer(page_index, page, assets, primitives, runs)
+            annotations, grid = await text_layer(page_index, page, assets, primitives, runs, scale)
             lookup = annotation_lookup(annotations)
             for asset, log in zip(assets, logs):
                 asset.evidence = log.finalize(asset.measurements, lookup)

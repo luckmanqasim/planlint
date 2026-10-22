@@ -4,8 +4,11 @@ no DB. Coordinates are synthetic PDF points; scale is real-inches per point."""
 
 from __future__ import annotations
 
+import pytest
+
 from planlint.ingest.dimensions import (
     Dimension,
+    bind_metric_dimensions,
     build_dimension_grid,
     measure_span,
 )
@@ -63,3 +66,26 @@ def test_best_span_returns_the_dimension_with_its_label():
     best = best_span(grid, "h", 105.0, 244.0)
     assert best is not None and (best.value_in, best.label) == (148.0, label)
     assert best_span(grid, "h", 300.0, 400.0) is None
+
+
+# Metric drafting prints millimetres with no unit; a bare figure is a dimension only
+# when the line it sits on is that long at the sheet's scale.
+METRIC = 100 / 72  # 1:100, real inches per PDF point
+
+
+def test_a_bare_millimetre_figure_binds_to_its_dimension_line():
+    line = Primitive(p0=(100.0, 50.0), p1=(100.0 + 3600 / 25.4 / METRIC, 50.0))  # 3600 mm long
+    labels = [TextLabel("3600", (140, 36, 160, 44)), TextLabel("101", (300, 300, 312, 308))]
+    assert bind_metric_dimensions(labels, [line], METRIC) == {0: pytest.approx(141.73, abs=0.01)}
+
+
+def test_a_bare_figure_its_line_does_not_measure_stays_unbound():
+    line = Primitive(p0=(100.0, 50.0), p1=(160.0, 50.0))  # 2117 mm at 1:100
+    assert bind_metric_dimensions([TextLabel("3600", (120, 36, 140, 44))], [line], METRIC) == {}
+
+
+def test_a_stroke_shorter_than_the_figure_is_not_its_dimension_line():
+    # A room number over a short stroke whose length happens to match it in mm.
+    scale = 48 / 72  # 1/4" = 1'-0"
+    stroke = Primitive(p0=(203.0, 210.0), p1=(203.0 + 120 / 25.4 / scale, 210.0))
+    assert bind_metric_dimensions([TextLabel("120", (198, 200, 214, 208))], [stroke], scale) == {}

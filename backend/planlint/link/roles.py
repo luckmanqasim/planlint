@@ -84,7 +84,8 @@ class RoleContext:
     """What the classifier knows about the page beyond its text: its size and type,
     its own sheet number and titles, the drawing set's registry, the keys parsed from
     the set's schedules/specs/keynote legends, the spaces drawn on it, and which runs
-    the grid detector found to be grid bubbles."""
+    the grid detector found to be grid bubbles and which bare figures sit on their
+    dimension lines."""
 
     page_width: float
     page_height: float
@@ -97,6 +98,8 @@ class RoleContext:
     keynote_keys: frozenset[str] = frozenset()
     spaces: tuple[BBox, ...] = ()
     grid_runs: Mapping[int, str] = field(default_factory=dict)  # run index → grid key
+    # run index → inches: bare metric figures bound to their dimension line
+    dimension_runs: Mapping[int, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -312,6 +315,8 @@ def _classify(
         return R.CALLOUT, f"{callout.group(1)}/{callout.group(2)}", None, None
     if index in ctx.grid_runs:
         return R.GRID_LABEL, ctx.grid_runs[index], None, None
+    if index in ctx.dimension_runs:  # '3600' on its dimension line, not a room number
+        return R.DIMENSION, None, ctx.dimension_runs[index], "in"
     if ctx.sheet_type is SheetType.SCHEDULE:
         return (R.TITLE if norm_text(text) in ctx.titles else R.SCHEDULE), None, None, None
 
