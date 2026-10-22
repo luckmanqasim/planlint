@@ -84,3 +84,15 @@ def test_harvest_needs_scale():
     got = harvest_measurements(page, {Parameter.RISER_HEIGHT})
     doc.close()
     assert got == {}
+
+
+def test_harvest_reads_the_scale_past_a_note_about_scaling():
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((60, 40), "DO NOT SCALE DRAWINGS", fontsize=9)  # read before the scale
+    page.insert_text((60, 60), SCALE_TEXT, fontsize=9)
+    page.draw_line((100, 200), (100 + 7.0 * 4.5, 200))
+    page.insert_text((100, 194), '7"', fontsize=8)
+    got = harvest_measurements(page, {Parameter.RISER_HEIGHT})
+    doc.close()
+    assert got == {Parameter.RISER_HEIGHT: 7.0}

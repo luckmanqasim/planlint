@@ -8,6 +8,7 @@ from planlint.ingest.vector_geometry import (
     TextLabel,
     detect_pdf_type,
     extract_primitives,
+    find_scale_text,
     measure_asset,
     parse_dimension_label,
     parse_scale,
@@ -40,6 +41,12 @@ def test_scale_with_prefix_text():
 
 def test_scale_garbage():
     assert parse_scale("NOT A SCALE") is None
+
+
+def test_scale_text_is_the_first_statement_not_a_note_about_scaling():
+    texts = ["DO NOT SCALE DRAWINGS", 'SCALE: 1/4" = 1\'-0"', "SCALE: 1:50"]
+    assert find_scale_text(texts) == 'SCALE: 1/4" = 1\'-0"'
+    assert find_scale_text(["DO NOT SCALE DRAWINGS", "SCALE: AS NOTED"]) is None
 
 
 def test_scale_empty():

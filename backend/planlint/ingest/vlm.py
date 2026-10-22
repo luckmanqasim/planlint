@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent, BinaryContent, ModelRetry
 
 from planlint.ingest.sheet_type import SheetType
-from planlint.ingest.vector_geometry import build_wall_runs
+from planlint.ingest.vector_geometry import build_wall_runs, find_scale_text
 from planlint.models import AssetType, BBox
 
 import re
@@ -380,8 +380,8 @@ def detect_from_labels(labels, primitives=()) -> VlmPage:
         upper = text.upper()
         ref = _REF_LABEL.match(text)
         bare = _BARE_MARK.match(upper)
-        if "SCALE" in upper:
-            scale_text = text
+        if "SCALE" in upper:  # the drawing's scale, or a note about scaling it
+            scale_text = scale_text or find_scale_text([text])
         elif ref:
             references.append(
                 VlmReference(

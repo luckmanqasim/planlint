@@ -65,3 +65,10 @@ def test_bare_marks_become_openings_at_the_tag():
     }
     door = next(e for e in page.entities if e.name == "D3")
     assert door.box == (165.0, 274.5, 205.0, 314.5)  # a door-sized box around the tag
+
+
+def test_the_scale_is_the_printed_statement_not_a_note_about_scaling():
+    page = detect_from_labels(
+        [lbl("SCALE: 1/4\" = 1'-0\"", 20, 20, w=80), lbl("DO NOT SCALE DRAWINGS", 20, 700, w=90)], WALLS
+    )
+    assert page.scale_text == "SCALE: 1/4\" = 1'-0\""

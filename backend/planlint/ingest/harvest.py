@@ -66,9 +66,9 @@ def harvest_measurements(
         if region is not None
         else labels
     )
-    scale_text = next(
-        (lbl.text for lbl in region_labels if "SCALE" in lbl.text.upper()), None
-    ) or next((lbl.text for lbl in labels if "SCALE" in lbl.text.upper()), None)
+    scale_text = geometry.find_scale_text(lbl.text for lbl in region_labels) or geometry.find_scale_text(
+        lbl.text for lbl in labels
+    )
     scale = geometry.parse_scale(scale_text or "")
     if scale is None:  # can't ground a dimension without a scale
         return {}

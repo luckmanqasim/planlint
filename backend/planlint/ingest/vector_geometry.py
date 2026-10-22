@@ -8,7 +8,7 @@ the vector geometry whenever the PDF has any.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from planlint.models import BBox, Parameter
@@ -119,6 +119,13 @@ def parse_scale(text: str) -> float | None:
         if ratio > 0:
             return ratio / 72.0
     return None
+
+
+def find_scale_text(texts: Iterable[str]) -> str | None:
+    """The first printed scale statement among `texts`: a line that names SCALE and
+    parses as one. A note that only mentions scaling ('DO NOT SCALE DRAWINGS') or a
+    scale with no ratio ('SCALE: AS NOTED') is passed over, never taken as the scale."""
+    return next((t for t in texts if "SCALE" in t.upper() and parse_scale(t) is not None), None)
 
 
 # --------------------------------------------------------------- dimensions

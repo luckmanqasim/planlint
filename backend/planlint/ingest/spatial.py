@@ -639,9 +639,10 @@ async def ingest_floorplan(
                 vlm_page = await detect_page(png, model)
 
             # Scale priority: manual override > deterministic text scan > VLM.
-            scale_text = manual_scale_text or next(
-                (label.text for label in labels if "SCALE" in label.text.upper()),
-                vlm_page.scale_text,
+            scale_text = (
+                manual_scale_text
+                or geometry.find_scale_text(label.text for label in labels)
+                or vlm_page.scale_text
             )
             scale = geometry.parse_scale(scale_text or "")
             if scale is None:
