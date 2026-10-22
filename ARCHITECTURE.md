@@ -16,11 +16,12 @@ machinery.
 8. [Backend: the link graph](#8-backend-the-link-graph)
 9. [Backend: semantic ingestion](#9-backend-semantic-ingestion)
 10. [Backend: verification](#10-backend-verification)
-11. [The deterministic seam in detail](#11-the-deterministic-seam-in-detail)
-12. [Frontend](#12-frontend)
-13. [Testing architecture](#13-testing-architecture)
-14. [Configuration & runtime](#14-configuration--runtime)
-15. [Where to extend](#15-where-to-extend)
+11. [Backend: review agents](#11-backend-review-agents)
+12. [The deterministic seam in detail](#12-the-deterministic-seam-in-detail)
+13. [Frontend](#13-frontend)
+14. [Testing architecture](#14-testing-architecture)
+15. [Configuration & runtime](#15-configuration--runtime)
+16. [Where to extend](#16-where-to-extend)
 
 ---
 
@@ -52,6 +53,12 @@ row or note that defines its tag, the sheet or detail it points to, the code cla
 it cites — each link typed and carrying how it was established. It is what the
 reviewer navigates, what steers clause retrieval, and where every measurement's
 evidence lives.
+
+On top of the link graph sit the **review agents** (§11): tool-using readers that
+explain an asset's verdicts, answer questions about the set, place the notes the
+rules can't, and learn an office's tag conventions. Their tools are read-only and
+project-scoped, their output must cite what they opened and may not claim a verdict
+the checker didn't reach, and every run is kept as a trajectory a reviewer can audit.
 
 ---
 
@@ -126,6 +133,14 @@ backend/planlint/
     ai_linker.py      model-proposed links for the long tail, validator-gated
     box_index.py      uniform-grid spatial index the linkers query
     graph.py          DocumentLinks: accumulate a document's links, persist once
+  agents/         review agents over the link graph (§11)
+    toolkit.py        read-only, project-scoped tools; records what an agent opened
+    grounding.py      the checks every agent output must pass (cites, verdicts, numbers)
+    trajectory.py     an agent run as an auditable AgentRun
+    runner.py         run an agent under limits; a failed run keeps its trajectory
+    explainer.py      why an asset got its verdicts (+ offline composer)
+    ask.py            questions about the set, answered with citations (+ offline)
+    conventions.py    learn a set's tag formats as rules, behind a deterministic gate
   verify/         the pipeline and the verdict authority
     pipeline.py       run_full / ingest_pending_documents / run_verification
     code_hunter.py    retrieve governing clauses (vector search + ancestry)
@@ -137,8 +152,8 @@ backend/planlint/
 
 frontend/src/
   app/            Next.js routes (home, project workspace)
-  components/     the two-pane reviewer, inspectors, connections, command palette
-  lib/            HTTP client, types, verdict/asset/link presentation, jumps, URL state
+  components/     the two-pane reviewer, inspectors, connections, explain, command palette
+  lib/            HTTP client, types, verdict/asset/link/agent presentation, jumps, URL state
 ```
 
 ---
@@ -197,6 +212,14 @@ retry, never a corrupt graph.
 - **`MeasurementEvidence`** — one candidate value for one asset parameter: `value`,
   `source`, `confidence`, `grounded`, `chosen`, and the node it came from
   (`annotation_id` / `definition_id` / `detail_id`). Stored on the asset.
+- **`AgentRun`** — an agent's trajectory: `agent` (explainer / ask / linker /
+  conventions), `subject`, `model` (or `offline`), `status` (ok / failed / offline),
+  `steps` (`AgentStep`: a tool call with what it found and the node ids it returned,
+  a correction a validator forced, the answer), `output`, request and token counts.
+  AI links carry the `agent_run_id` that proposed them.
+- **`Explanation`** (`summary`, `points`, `checks`) and **`Answer`** (`answer`,
+  `cites`, `found`) — agent output; every `Cited` sentence carries at least one
+  citation.
 - **`RunSummary`** — `run_id`, `counts` (per verdict), `errors`.
 
 Canonical units: lengths compare in **inches**, areas in **square metres**
@@ -236,6 +259,9 @@ data dir.
 | `GET /assets/{id}/context` | an asset's evidence (resolved to source nodes), links, detail chain, sheet references, cited clauses, and the parameters whose strong sources disagree |
 | `GET /annotations/{id}` | one annotation with its resolved links |
 | `GET /projects/{id}/search?q=&limit=` | hybrid keyword + semantic search over assets, text, definitions, sheets and clauses |
+| `POST /assets/{id}/explain?refresh=` | why an asset got its verdicts, every point cited (node refs); cached per verification run |
+| `POST /projects/{id}/ask` | a question about the set (≤ 500 chars), answered with citations |
+| `GET /agent-runs/{id}` | one agent run's trajectory: steps, model, usage |
 
 ### `api/runs.py` — `RunManager`
 Holds in-memory run state with a cap + TTL eviction. Each run buffers its
@@ -266,7 +292,9 @@ else in the codebase talks to Neo4j.
 (:Sheet)-[:HAS_ANNOTATION]->(:Annotation)                              // every printed text line
 (:Document)-[:HAS_DEFINITION]->(:Definition)                           // schedule rows, keynotes, notes
 (a)-[:ANNOTATES|MEASURES|KEYED_TO|DEFINED_BY|APPLIES_TO|REFERS_TO|
-     CITES|CONNECTS|WITHIN|MENTIONS {method, confidence, rationale}]->(b) // the link graph (§8)
+     CITES|CONNECTS|WITHIN|MENTIONS {method, confidence, rationale, agent_run_id}]->(b) // the link graph (§8)
+(:Project)-[:HAS_AGENT_RUN]->(:AgentRun)                               // agent trajectories (§11)
+(:PhysicalAsset)-[:EXPLAINED_BY {verification_run}]->(:AgentRun)       // the explanation cache
 ```
 
 Vector indexes cover clause, definition and annotation embeddings (annotations are
@@ -301,6 +329,10 @@ and clause ids across five labels.
   `annotation_context`, `asset_context`, `asset_search_context`, `clauses_by_ids`.
 - Search: `search` fuses the full-text index with project-scoped vector similarity
   by reciprocal-rank fusion (`fuse_ranked`, k = 60).
+- Agents: `node_projects` (how tools refuse another project's ids), `nodes_by_ids`
+  (citations as node refs), `asset_verdicts` (the latest run's, per asset),
+  `definition_context`, `save_agent_run` / `get_agent_run`, `link_explanation` /
+  `cached_explanation`, `set_document_conventions`.
 - Deletes run per label in batched transactions (`CALL (n) { DETACH DELETE n } IN
   TRANSACTIONS`), so a project with tens of thousands of annotations deletes without
   one giant cartesian match.
@@ -337,7 +369,7 @@ the largest and most heuristic subsystem — and where the honest limitations li
    plan), elevations/sections run the vertical-dimension detector, and skip-types
    (foundation, roof, RCP/electrical, detail, cover) are recorded but not linted.
 3. **Per detected entity** (vector path): snap the box to geometry, then resolve
-   its measurements by a strict **precedence** (see §11), attach `source` +
+   its measurements by a strict **precedence** (see §12), attach `source` +
    `confidence`, and keep the asset only if it carries something checkable. Plan
    reference callouts and fixture/finish codes are detected here and bound to the
    nearest asset.
@@ -465,7 +497,7 @@ verdict:
 - **clause retrieval** — clauses the drawing cites for an asset are retrieved first,
   and the asset's linked context steers the rest (§10, `code_hunter`);
 - **the checker** — every candidate value for a measurement is kept as evidence,
-  and strong sources that disagree send the asset to review (§11).
+  and strong sources that disagree send the asset to review (§12).
 
 ### Nodes and edges
 
@@ -528,14 +560,18 @@ confident link per source, target and kind).
 ### The AI linker (`link/ai_linker.py`, real mode only)
 
 Rules place most text. What is left is prose an engineer connects by reading the
-sheet ("TEMPERED GLAZING", "PROVIDE BLOCKING FOR GRAB BARS"). One text-model call
-per plan sheet proposes `ANNOTATES` / `MENTIONS` links (and may re-label text the
+sheet ("TEMPERED GLAZING", "PROVIDE BLOCKING FOR GRAB BARS"). Per plan sheet, in
+chunks of notes, a tool-using agent gets only the notes to place and looks around
+each one: `elements_near`, `elements_named`, `leader_targets`, `definitions_named`,
+`text_near`. It proposes `ANNOTATES` / `MENTIONS` links (and may re-label text the
 rules left as `other`, never into a role the rules own). The output validator
-accepts a proposal only with the corroboration a person would cite — the note sits
-near the element, names it (a whole token shared with its label or key), or a drawn
-leader joins them — and bounces the rest with `ModelRetry`. Accepted links are
-`method=ai` at 0.7, shown dashed with their rationale, and feed search, the
-Connections panel and retrieval — **never a measurement, never a verdict**.
+accepts a proposal only when the target came back from one of those tools *and* the
+drawing corroborates it the way a person would cite — the note sits near the
+element, names it (a whole token shared with its label or key), or a drawn leader
+joins them — and bounces the rest with `ModelRetry`. Accepted links are `method=ai`
+at 0.7, shown dashed with their rationale and the agent run that proposed them, and
+feed search, the Connections panel and retrieval — **never a measurement, never a
+verdict**. Each chunk's run (failed ones too) is persisted with the link graph.
 `PLANLINT_AI_LINKING=0` turns it off.
 
 ### Search (`repository.search`)
@@ -548,7 +584,7 @@ meaning, or both.
 
 ### Invariants
 - A link never carries a number into the checker: measurements come only from the
-  grounded precedence (§11), and `MeasurementEvidence` records where each came from.
+  grounded precedence (§12), and `MeasurementEvidence` records where each came from.
 - A citation links only to a clause with exactly that id in the project's codebooks;
   a citation to a code that isn't loaded links to nothing, and the reviewer is told.
 - Re-ingesting a document (after a manual scale) first clears its sheets, assets
@@ -642,7 +678,102 @@ arithmetic or renders judgment here.
 
 ---
 
-## 11. The deterministic seam in detail
+## 11. Backend: review agents
+
+The link graph turns a drawing set into something an agent can navigate: open an
+element, follow its links, read the clause it cites. The review agents do the
+open-ended reading a reviewer does — while everything that must be reproducible
+stays deterministic. **No agent writes a verdict, a measurement, evidence or a
+constraint, and no agent may even *claim* a verdict the checker didn't reach.**
+
+### Toolkit (`agents/toolkit.py`)
+
+`SetTools` is an agent run's deps: the repository, the project, the embedder and a
+`Recorder`. Every tool is read-only and project-scoped — a node's project is checked
+(`node_projects`) before it is opened, so an id a model guessed, or one from another
+project, reads as "not in this project".
+
+| tool | returns |
+|---|---|
+| `search_set(query, limit)` | hybrid search hits (id, kind, title, snippet, how matched) |
+| `open_asset(asset_id)` | measurements, every reading behind them (which one the checker used), the checker's latest verdicts with reasons, disagreements, links, details, references, cited clauses |
+| `open_text(annotation_id)` | the text, its role and parsed value, its links |
+| `open_clause(regulation_id)` | clause id, title, hierarchy, text, ancestors |
+| `open_definition(definition_id)` | a schedule row's fields, a note's text and scope, its links |
+
+The recorder logs each call by tool-call id (tool, arguments, a one-line summary,
+the node ids returned) and accumulates what the agent has *seen* (citations must come
+from it), the text it *read* (numbers must appear in it), and per asset the verdicts
+it may speak to.
+
+### Grounding (`agents/grounding.py`)
+
+Every agent's output validator runs the same deterministic checks, and bounces the
+output with the reasons (`ModelRetry`):
+- **cite only what you opened** (`unseen`);
+- **claim no verdict the checker didn't reach** (`verdict_claims`, negation-aware:
+  "does not comply" is a violation claim). The allowed set is the stored verdicts plus
+  any the checker discussed in its own reasons (`allowed_claims`) — a cross-source
+  review names both sides' outcomes, and an explanation may echo them;
+- **state no magnitude nothing you opened contains** (`ungrounded_numbers`), in any
+  notation: feet-inches, inches, mm, m, m², ft², ratios and percentages are converted
+  before comparison (2'-6" is 30 in; 815 mm is 32 in); bare numbers — clause ids,
+  tags, counts — are never treated as magnitudes.
+
+### Runs (`agents/runner.py`, `agents/trajectory.py`)
+
+`run_agent` runs an agent at temperature 0 under its usage limits and captures its
+messages even when it fails; `build_run` turns the recorder's calls (in the order
+the model asked) and the run's retry prompts into an `AgentRun`. A failure raises
+`AgentFailed` carrying the partial trajectory, so callers store it and answer
+another way. `offline_run` records a deterministic composer's reads the same way.
+
+### Explainer (`agents/explainer.py`)
+
+Opens the asset first (enforced), then whatever helps; writes a summary, up to six
+cited points and up to three checks for the drawing. Cached per (asset, latest
+verification run) as an `EXPLAINED_BY` edge to the run; an offline explanation is
+rewritten once a model is available. `explain_offline` composes the same shape with
+no model — the checker's reasons, the readings behind each measurement, a check for
+every disagreement ("Confirm D4's clear width: the schedule says 36 in, the label
+beside it says 30 in") — and holds itself to the same grounding rules.
+
+### Ask (`agents/ask.py`)
+
+A single-turn question: the agent searches, opens what the hits point to, and answers
+in a few sentences with citations. A compliance claim must be backed by a verdict on
+an element the agent opened, so "does D2 comply?" is answered by reporting the
+checker. `found=false` ("the drawings don't say") is accepted as honest. Offline, the
+answer is the closest search matches — said as matches — after the question's
+punctuation and question words are dropped. Every ask is stored as a run.
+
+### Convention learner (`agents/conventions.py`)
+
+Once per floor plan (real mode), after definitions are parsed and before roles are
+classified, an agent reads a bounded sample of the set's text — schedule keys, the
+headings it prints, up to 300 short text runs from the plans — and proposes the
+office's door/window tag and room-number formats as regular expressions, and its
+note headings. It emits rules, never classifications. `validate_conventions` keeps
+only what the same sample bears out: ≤ 60 characters, compiling, no nested
+quantifiers, backreferences or lookarounds, not matching empty text; examples copied
+from the drawing; at least three matches but no more than 40% of the text; nothing
+that reads as a dimension, scale, slope, sheet number or grid key; a tag pattern
+fitting at least one schedule key; a heading that is a whole line and names notes.
+The gate's reasons go back to the model while it has retries; the final answer is
+filtered, not bounced. Accepted conventions are stored on the `Document` with their
+run, slot into `link/roles.py` right after the built-in rule they extend (so a set
+the built-ins read is classified as before), and learned headings re-read the notes.
+
+### Limits and settings
+
+Explain and ask: 8 requests, 16 tool calls per run; a linker chunk: 12 and 24; the
+convention learner: 4 requests. `PLANLINT_AGENTS` (default on) gates explain, ask and
+the convention learner in real mode; `PLANLINT_AGENT_MODEL` picks their model (empty:
+the text model). Offline mode, or agents off, answers with the deterministic composers.
+
+---
+
+## 12. The deterministic seam in detail
 
 This is the part to protect. Two things make a PlanLint verdict trustworthy:
 **(a)** every measurement is grounded before it can be checked, and **(b)** the
@@ -694,7 +825,7 @@ dimensioned at 2'-6".
 
 ---
 
-## 12. Frontend
+## 13. Frontend
 
 Next.js App Router; Tailwind theme tokens (dark-only); optimistic mutations
 reconciled on failure; effect cleanup mandatory.
@@ -729,7 +860,13 @@ reconciled on failure; effect cleanup mandatory.
   was read, and everything it links to; cited clauses no codebook answers are listed.
 - `SheetTextIndex.tsx` — the Text tab: the sheet's text grouped by role, filterable.
 - `CommandPalette.tsx` — Ctrl/Cmd+K search over the whole set (debounced, abortable,
-  grouped, keyboard-driven); Enter jumps.
+  grouped, keyboard-driven); Enter jumps. Input that reads as a question (or Tab)
+  switches to Ask: the ask agent's answer above the results, its citations first.
+- `ExplanationCard.tsx` — "Explain these verdicts" for the selected asset: summary,
+  cited reasons and checks (chips jump), a credit line (model and lookups, or written
+  without AI) and the steps on demand. Runs only when asked.
+- `AgentSteps.tsx` — one agent run's steps, fetched on demand; also opened from an
+  AI-suggested link ("How the AI found this").
 - `AssetIndex.tsx` — browse every asset on the sheet, grouped worst-verdict-first.
 - `CanvasLegend.tsx` — the overlay key that is also a verdict filter.
 - `CodebookModal.tsx` — renders one codebook PDF page ("view in codebook"), with
@@ -755,16 +892,20 @@ reconciled on failure; effect cleanup mandatory.
 - `navigate.ts` — `planJump`: where a jump to any node lands (sheet, selection,
   focus box, or the clause pane).
 - `overlay.ts` — text-layer filtering, hit-testing, connector endpoints, jump zoom.
-- `palette.ts` / `deeplink.ts` — palette ordering and keyboard stepping; URL state.
+- `palette.ts` / `deeplink.ts` — palette ordering and keyboard stepping (the answer's
+  citations first in Ask mode); URL state.
+- `agents.ts` — when palette input is a question, step labels, the credit line.
 - `useVerificationRun.ts` — owns a run's lifecycle: start → SSE events →
   done/error; drives `RunProgress` and triggers a results refetch.
 
 ---
 
-## 13. Testing architecture
+## 14. Testing architecture
 
 **No test hits an LLM or a live database by default.**
-- Agent tests use Pydantic AI `TestModel`/`FunctionModel` — zero API calls.
+- Agent tests use Pydantic AI `TestModel`/`FunctionModel` — zero API calls. Review
+  agents are scripted through multi-step tool use, and every validator is tested by
+  scripted bad output that must be bounced, then corrected or dropped.
 - Graph tests use a `FakeRepository` (injected via `create_app`); a `FakeEmbedder`
   stands in for fastembed.
 - Only `-m integration` needs Neo4j (`docker compose up -d neo4j`);
@@ -781,10 +922,11 @@ demo/E2E mode and the CI determinism guarantee.
 
 ---
 
-## 14. Configuration & runtime
+## 15. Configuration & runtime
 
 `config.py` centralizes every knob (`settings`): model strings, Neo4j connection,
-data/samples dirs, parser mode, `planlint_offline_sample`, Docling chunk size.
+data/samples dirs, parser mode, `planlint_offline_sample`, Docling chunk size, and the
+agent switches (`planlint_ai_linking`, `planlint_agents`, `planlint_agent_model`).
 
 **Runtime discipline**
 - **Event loop stays responsive.** All sync CPU-bound work (PDF parse, embed,
@@ -801,7 +943,7 @@ data/samples dirs, parser mode, `planlint_offline_sample`, Docling chunk size.
 
 ---
 
-## 15. Where to extend
+## 16. Where to extend
 
 - **A new asset type** → add to `AssetType`, teach the VLM prompt (`vlm.py`) to
   classify it, add any measurement to `Parameter`, and (if geometric) a grounding
@@ -811,7 +953,7 @@ data/samples dirs, parser mode, `planlint_offline_sample`, Docling chunk size.
   ingestion with a real provenance, and (if it needs special comparison, like area
   or slope) a `_check_*` branch in `checker.py`.
 - **A new grounding source for a measurement** → add it to the precedence chain in
-  `spatial.py` (§11) with an explicit `source`/confidence; never let a model number
+  `spatial.py` (§12) with an explicit `source`/confidence; never let a model number
   bypass grounding.
 - **A new codebook format** → most likely a new parser path feeding the one
   `build_clause_tree_from_structure`; wire it through `resolve_parser_mode`.
@@ -819,6 +961,10 @@ data/samples dirs, parser mode, `planlint_offline_sample`, Docling chunk size.
   in `link/graph.py`) that emits `Link`s with an honest `LinkMethod`; a new
   relationship needs a `LinkKind` member (the closed set Cypher may interpolate) and a
   phrase in the frontend's `lib/links.ts`.
+- **A new agent** → build it on `SetTools` (or its own deps with a `Recorder`), run
+  it through `run_agent`, and give its output validator the `grounding.py` checks;
+  add a deterministic composer for offline mode. If it proposes rules, gate them
+  against the drawing's own data before anything uses them.
 - **A new API capability** → a thin handler in `routes.py` + a repository method in
   `repository.py` (all Cypher stays there). Keep boundaries as `models.py` types.
 

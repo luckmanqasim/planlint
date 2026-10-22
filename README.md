@@ -127,6 +127,25 @@ re-verifying an unchanged codebook re-runs zero extractions.
   corroborates, and they are shown dashed with the model's reason. They never touch
   a measurement or a verdict.
 
+### Agents that read, never rule
+
+- **Explain these verdicts** — select an element and get a short explanation of why
+  it got its verdicts and what to check on the drawing, every sentence with links to
+  the schedule row, dimension or clause it rests on.
+- **Ask the set** — type a question into Ctrl/Cmd+K ("which doors need panic
+  hardware?") and get an answer with citations; compliance questions are answered by
+  reporting the checker, never by the model's own judgment.
+- **Learned drafting conventions** — once per drawing set, an agent proposes how the
+  office drafts its tags (door tags numbered by room, lettered room numbers, its own
+  note headings); a deterministic gate keeps only patterns the set's own text bears
+  out.
+- **Every run is auditable** — each explanation, answer, AI link and learned
+  convention points to an agent run whose steps (what it looked up, what it found,
+  what the validators made it correct) you can open. An agent may not cite what it
+  didn't open, state a number it didn't read, or claim a verdict the checker didn't
+  reach. Without an API key, explain and ask still work from deterministic composers,
+  labelled as written without AI.
+
 **Full module-by-module tour — grounding rules, provenance tiers, the graph schema →
 [`ARCHITECTURE.md`](ARCHITECTURE.md).**
 
@@ -198,6 +217,8 @@ cd backend && uv sync --extra docling
 | `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` | `127.0.0.1:7687` / `neo4j` / … | Graph database |
 | `PLANLINT_OFFLINE_SAMPLE` | `0` | Deterministic offline mode (demo/dev only) |
 | `PLANLINT_AI_LINKING` | `1` | Let the text model propose validator-gated links for notes the rules couldn't place (real mode only) |
+| `PLANLINT_AGENTS` | `1` | Review agents: explain, ask, and learning a set's tag conventions (real mode; offline, deterministic composers answer) |
+| `PLANLINT_AGENT_MODEL` | *(empty)* | Model for the review agents; empty uses `PLANLINT_TEXT_MODEL` |
 
 Detection quality is bounded by the vision model: a stronger vision model reads
 hatched wall piers and garage doors more reliably than a lightweight one. Embeddings

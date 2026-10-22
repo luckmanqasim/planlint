@@ -1,7 +1,7 @@
 """Measurement evidence: keep every candidate value, not just the winner.
 
 Spatial ingestion resolves each asset parameter by a strict precedence (schedule >
-dimension grid > label > wall gap > …, see ARCHITECTURE §11). That precedence is
+dimension grid > label > wall gap > …, see ARCHITECTURE §12). That precedence is
 unchanged — but the values it passed over are evidence too. Recording all of them,
 each tied to the printed text, schedule row or detail it came from, lets a reviewer
 see exactly why a door is 36″, and lets the checker refuse a clean verdict when two
