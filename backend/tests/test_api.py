@@ -474,7 +474,8 @@ async def test_explain_degrades_to_offline_when_the_agent_fails(tmp_path, monkey
             response = await http.post("/assets/asset-d2/explain")
             assert response.status_code == 200
             body = response.json()
-            assert body["offline"] is True and "provider unavailable" in body["degraded"]
+            assert body["offline"] is True and "the model call failed" in body["degraded"]
+            assert "provider unavailable" not in body["degraded"]  # raw provider text stays in the log
             assert any(run["status"] == "failed" for run in app.state.repo.agent_runs.values())
 
 

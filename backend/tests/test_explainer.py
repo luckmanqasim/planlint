@@ -134,7 +134,7 @@ async def test_a_failed_run_is_kept_for_audit():
         await explain_asset("asset-d2", repo=repo, project_id=PROJECT, embedder=None,
                             model=FunctionModel(broken))
     assert failure.value.run.status == "failed"
-    assert "provider unavailable" in failure.value.run.output["error"]
+    assert failure.value.run.output["error"] == "the model call failed (RuntimeError)"
 
 
 async def test_offline_composer_explains_a_disagreement():
