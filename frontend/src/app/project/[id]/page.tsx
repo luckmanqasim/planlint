@@ -19,6 +19,7 @@ import CodePane from "@/components/CodePane";
 import CommandPalette from "@/components/CommandPalette";
 import ConfirmDialog, { type ConfirmRequest } from "@/components/ConfirmDialog";
 import ConnectionsPanel from "@/components/ConnectionsPanel";
+import ExplanationCard from "@/components/ExplanationCard";
 import PlanViewer from "@/components/PlanViewer";
 import RunProgress from "@/components/RunProgress";
 import SheetTextIndex from "@/components/SheetTextIndex";
@@ -755,6 +756,13 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                   onViewClause={setCodebookView}
                   onLocate={selectedAsset ? locateSelectedAsset : undefined}
                 />
+                {selectedAsset && (
+                  <ExplanationCard
+                    key={selectedAsset.id}
+                    assetId={selectedAsset.id}
+                    onNavigate={navigateTo}
+                  />
+                )}
                 {selectedAsset && (
                   <ConnectionsPanel
                     context={assetContext}

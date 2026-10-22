@@ -3,9 +3,12 @@
 // body); the SSE helper returns an unsubscribe and settles exactly once.
 
 import type {
+  AgentRun,
   Annotation,
   AnnotationContext,
+  AskResult,
   AssetContext,
+  ExplainResult,
   ProjectSummary,
   Results,
   RunEvent,
@@ -97,6 +100,24 @@ export const api = {
     fetch(`${API_URL}/projects/${projectId}/results`).then((r) =>
       json<Results>(r),
     ),
+
+  /** Why an asset got its verdicts — cached per verification run unless `refresh`. */
+  explainAsset: (assetId: string, refresh = false, signal?: AbortSignal) =>
+    fetch(`${API_URL}/assets/${assetId}/explain${refresh ? "?refresh=true" : ""}`, {
+      method: "POST",
+      signal,
+    }).then((r) => json<ExplainResult>(r)),
+
+  ask: (projectId: string, question: string, signal?: AbortSignal) =>
+    fetch(`${API_URL}/projects/${projectId}/ask`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question }),
+      signal,
+    }).then((r) => json<AskResult>(r)),
+
+  agentRun: (runId: string, signal?: AbortSignal) =>
+    fetch(`${API_URL}/agent-runs/${runId}`, { signal }).then((r) => json<AgentRun>(r)),
 
   /** Queue a floor plan to be read again on the next verification run. */
   reingestDocument: (documentId: string) =>

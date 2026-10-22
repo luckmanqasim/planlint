@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { groupHits, stepIndex } from "./palette";
+import { groupHits, stepIndex, withAnswerCites } from "./palette";
 import type { NodeLabel, SearchHit } from "./types";
 
 function hit(id: string, label: NodeLabel, score = 1): SearchHit {
@@ -45,5 +45,18 @@ describe("stepIndex", () => {
   });
   it("stays put on an empty list", () => {
     expect(stepIndex(0, 1, 0)).toBe(0);
+  });
+});
+
+describe("withAnswerCites", () => {
+  it("puts the answer's citations first and renumbers everything after them", () => {
+    const groups = groupHits([hit("t", "Annotation"), hit("d", "PhysicalAsset")]);
+    const cited = withAnswerCites(groups, [hit("r", "Regulation"), hit("d", "PhysicalAsset")]);
+    expect(cited.map((g) => [g.title, g.items.map((h) => [h.id, h.index])])).toEqual([
+      ["Cited in the answer", [["r", 0], ["d", 1]]],
+      ["Elements", [["d", 2]]],
+      ["Drawing text", [["t", 3]]],
+    ]);
+    expect(withAnswerCites(groups, [])).toEqual(groups);
   });
 });

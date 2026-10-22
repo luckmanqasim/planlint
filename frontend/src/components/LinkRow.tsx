@@ -2,10 +2,12 @@
 
 // One link in a connections list — what the far end is and how the link was made —
 // and the grouped list of them. An AI-suggested link is drawn dashed with its badge
-// and the model's stated reason, so a reviewer weighs it rather than trusts it.
-// Every row jumps to its target.
+// and the model's stated reason, so a reviewer weighs it rather than trusts it, and
+// can open the steps of the agent run that proposed it. Every row jumps to its target.
 
-import { Fragment } from "react";
+import { Fragment, useState } from "react";
+
+import AgentSteps from "@/components/AgentSteps";
 
 import {
   familyTextClass,
@@ -26,8 +28,10 @@ interface RowProps {
 
 export function LinkRow({ link, onNavigate, showFields }: RowProps) {
   const ai = isAiLink(link);
+  const [showSteps, setShowSteps] = useState(false);
   const fields = showFields && link.node.fields ? Object.entries(link.node.fields) : [];
-  return (
+  const runId = ai ? link.agent_run_id : null;
+  const row = (
     <button
       onClick={() => onNavigate(link.node)}
       title={`${methodLabel(link.method)} (${Math.round(link.confidence * 100)}% confidence)`}
@@ -61,6 +65,20 @@ export function LinkRow({ link, onNavigate, showFields }: RowProps) {
       )}
       {ai && link.rationale && <span className="ml-4 text-ink-dim">{link.rationale}</span>}
     </button>
+  );
+  if (!runId) return row;
+  return (
+    <div className="flex flex-col gap-1">
+      {row}
+      <button
+        onClick={() => setShowSteps((open) => !open)}
+        aria-expanded={showSteps}
+        className="ml-4 self-start rounded px-1 text-[11px] text-link hover:bg-surface-2"
+      >
+        {showSteps ? "Hide how the AI found this" : "How the AI found this"}
+      </button>
+      {showSteps && <AgentSteps runId={runId} onClose={() => setShowSteps(false)} />}
+    </div>
   );
 }
 

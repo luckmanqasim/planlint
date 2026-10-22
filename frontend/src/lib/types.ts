@@ -102,6 +102,8 @@ export interface LinkEdge {
   confidence: number;
   rationale: string;
   node: NodeRef;
+  /** The agent run that proposed it (AI links only). */
+  agent_run_id?: string | null;
 }
 
 export interface Annotation {
@@ -159,6 +161,58 @@ export interface SearchHit extends NodeRef {
   snippet: string;
   score: number;
   via: ("keyword" | "semantic")[];
+}
+
+// ---- review agents (POST /assets/{id}/explain, /projects/{id}/ask, GET /agent-runs/{id}) ----
+
+/** A sentence an agent wrote, with the nodes it rests on. */
+export interface CitedPoint {
+  text: string;
+  cites: NodeRef[];
+}
+
+interface AgentCredit {
+  agent_run_id: string;
+  model: string;
+  lookups: number;
+  offline: boolean;
+  /** Set when the agent failed and the offline composer answered instead. */
+  degraded: string | null;
+}
+
+export interface ExplainResult extends AgentCredit {
+  explanation: { summary: string; points: CitedPoint[]; checks: CitedPoint[] };
+  cached: boolean;
+}
+
+export interface AskResult extends AgentCredit {
+  answer: string;
+  found: boolean;
+  cites: NodeRef[];
+}
+
+export interface AgentStep {
+  kind: "tool" | "retry" | "answer";
+  tool: string;
+  args: Record<string, unknown>;
+  summary: string;
+  seen: string[];
+}
+
+export interface AgentRun {
+  id: string;
+  project_id: string;
+  agent: "explainer" | "ask" | "linker" | "conventions";
+  subject: string;
+  model: string;
+  status: "ok" | "failed" | "offline";
+  steps: AgentStep[];
+  output: Record<string, unknown>;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  started_at: string;
+  finished_at: string;
 }
 
 export interface Sheet {
