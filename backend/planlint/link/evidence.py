@@ -21,7 +21,12 @@ SOURCE_RANK: tuple[str, ...] = (
     "detail-grid", "detail-vlm", "elevation", "printed-area", "raster-fill", "slope-label",
 )
 _RANK = {source: i for i, source in enumerate(SOURCE_RANK)}
-_MATCH_TOL = 0.05  # the measured value equals the evidence value (rounding)
+# How far a kept measurement may sit from the evidence it came from: half the step
+# spatial ingestion rounds it to (lengths 0.1 in, areas 0.01 m², slopes 0.001). Any
+# wider and a rival slope (1:10 beside 1:12) reads as the chosen one — and the
+# checker's cross-check never sees the disagreement.
+_MATCH_TOL: dict[Parameter, float] = {Parameter.AREA: 0.005, Parameter.SLOPE: 0.0005}
+_LENGTH_MATCH_TOL = 0.05
 STRONG_CONFIDENCE = 0.85  # below this a source is a heuristic, not a rival
 
 # Values closer than this (or 3%, whichever is larger) agree.
@@ -88,12 +93,16 @@ class EvidenceLog:
         for parameter, measured in measurements.items():
             matching = [
                 i for i, e in enumerate(out)
-                if e.parameter == parameter and abs(e.value - measured) <= _MATCH_TOL
+                if e.parameter == parameter and _is_measured(parameter, e.value, measured)
             ]
             if matching:
                 best = min(matching, key=lambda i: _RANK.get(out[i].source, len(SOURCE_RANK)))
                 out[best] = out[best].model_copy(update={"chosen": True})
         return out
+
+
+def _is_measured(parameter: Parameter, value: float, measured: float) -> bool:
+    return abs(value - measured) <= _MATCH_TOL.get(parameter, _LENGTH_MATCH_TOL) + 1e-9
 
 
 def _agree(parameter: Parameter, a: float, b: float) -> bool:

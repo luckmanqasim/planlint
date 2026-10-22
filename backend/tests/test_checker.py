@@ -389,3 +389,18 @@ def test_area_rivals_cross_checked():
     result = check(room, rule)
     assert result.verdict == VerdictType.NEEDS_REVIEW
     assert "floor area" in result.reason and "8 m²" in result.reason
+
+
+def test_a_ramp_drawn_steeper_elsewhere_needs_review():
+    # Built the way ingestion builds it: the plan's 1:12 label chosen, a section's 1:10
+    # recorded beside it. The 1:10 would violate the 1:12 maximum.
+    from planlint.link.evidence import EvidenceLog
+
+    log = EvidenceLog()
+    log.add(Parameter.SLOPE, 1 / 12, "slope-label", 0.9)
+    log.add(Parameter.SLOPE, 0.1, "elevation", 0.9)
+    ramp = ramp_asset(round(1 / 12, 3))
+    ramp = ramp.model_copy(update={"evidence": log.finalize(ramp.measurements)})
+    result = check(ramp, slope_constraint(value=0.083))
+    assert result.verdict == VerdictType.NEEDS_REVIEW
+    assert "slope-label 1:12 (complies) vs elevation 1:10 (violates)" in result.reason

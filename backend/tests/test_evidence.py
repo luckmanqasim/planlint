@@ -7,7 +7,7 @@ from __future__ import annotations
 from planlint.link.evidence import EvidenceLog, disagreements
 from planlint.models import MeasurementEvidence, Parameter
 
-CW, OH, AREA = Parameter.CLEAR_WIDTH, Parameter.OPENING_HEIGHT, Parameter.AREA
+CW, OH, AREA, SLOPE = Parameter.CLEAR_WIDTH, Parameter.OPENING_HEIGHT, Parameter.AREA, Parameter.SLOPE
 
 
 def test_finalize_marks_the_value_precedence_kept():
@@ -40,6 +40,25 @@ def test_evidence_for_an_unmeasured_parameter_stays_unchosen():
     log = EvidenceLog()
     log.add(OH, 84.0, "schedule", 0.95, definition_id="def-1")
     assert [(e.parameter, e.chosen) for e in log.finalize({CW: 36.0})] == [(OH, False)]
+
+
+def test_a_rival_slope_is_never_taken_for_the_chosen_reading():
+    # 1:12 (0.083) and 1:10 (0.1) sit closer than a length's rounding slack. Marking the
+    # better-ranked 1:10 chosen would hide it from the checker's cross-check.
+    log = EvidenceLog()
+    log.add(SLOPE, 1 / 12, "slope-label", 0.9)
+    log.add(SLOPE, 0.1, "elevation", 0.9)
+    assert {e.source: e.chosen for e in log.finalize({SLOPE: round(1 / 12, 3)})} == {
+        "slope-label": True, "elevation": False,
+    }
+
+
+def test_a_measurement_rounded_by_ingestion_still_finds_its_evidence():
+    # spatial keeps widths to 0.1 in and areas to 0.01 m²; evidence keeps 3 decimals
+    log = EvidenceLog()
+    log.add(CW, 35.95, "wall-gap", 0.95)
+    log.add(AREA, 12.344, "dimension-grid", 0.9)
+    assert all(e.chosen for e in log.finalize({CW: round(35.95, 1), AREA: round(12.344, 2)}))
 
 
 def _ev(param, value, source, confidence=0.95, chosen=False, grounded=True):
