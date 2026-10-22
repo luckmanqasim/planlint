@@ -258,6 +258,21 @@ async def document_pdf(document_id: str, request: Request):
     return FileResponse(document["path"], media_type="application/pdf")
 
 
+@router.post("/documents/{document_id}/reingest")
+async def reingest_document(document_id: str, request: Request):
+    """Re-read a floor plan on the next verification run — for a drawing ingested
+    before PlanLint read its text, so its text layer and links get built."""
+    repo = _repo(request)
+    document = await repo.get_document(document_id)
+    if document is None:
+        raise HTTPException(404, "document not found")
+    if document.get("kind") != "floorplan":
+        # A codebook re-read would drop its clauses and their cached constraints.
+        raise HTTPException(422, "only floor plans can be re-read")
+    await repo.reset_document_ingestion(document_id)
+    return {"status": "re-run verification to re-read the drawing"}
+
+
 @router.patch("/documents/{document_id}/scale")
 async def set_document_scale(document_id: str, body: ScaleUpdate, request: Request):
     """Set a manual drawing scale to override failed auto-detection."""

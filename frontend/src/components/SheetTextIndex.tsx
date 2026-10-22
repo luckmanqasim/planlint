@@ -3,6 +3,7 @@
 // The Text tab: every line of text on the current sheet, grouped by what it is
 // (room names, tags, dimensions, notes…) with a filter. Selecting a row selects
 // that text and brings it into view on the canvas, zoomed until it is readable.
+// A sheet with no text at all may predate the text layer: it offers a re-read.
 
 import { useState } from "react";
 
@@ -15,9 +16,17 @@ interface Props {
   error: string | null;
   selectedAnnotationId: string | null;
   onSelect: (annotation: Annotation) => void;
+  /** Re-read this sheet's drawing (re-ingest + verify); absent while running. */
+  onReread?: () => void;
 }
 
-export default function SheetTextIndex({ annotations, error, selectedAnnotationId, onSelect }: Props) {
+export default function SheetTextIndex({
+  annotations,
+  error,
+  selectedAnnotationId,
+  onSelect,
+  onReread,
+}: Props) {
   const [query, setQuery] = useState("");
 
   if (error) {
@@ -28,9 +37,20 @@ export default function SheetTextIndex({ annotations, error, selectedAnnotationI
   }
   if (annotations.length === 0) {
     return (
-      <p className="px-4 py-6 text-xs text-ink-dim">
-        No text was read from this sheet. Run verification to ingest it.
-      </p>
+      <div className="px-4 py-6 text-xs text-ink-dim">
+        <p>
+          No text was read from this sheet. A drawing ingested before PlanLint read
+          drawing text has none; re-reading it builds its text and connections.
+        </p>
+        {onReread && (
+          <button
+            onClick={onReread}
+            className="mt-3 rounded-lg border border-edge bg-surface-2 px-3 py-1.5 text-ink hover:bg-edge focus:outline-2 focus:outline-accent"
+          >
+            Re-read this drawing
+          </button>
+        )}
+      </div>
     );
   }
 

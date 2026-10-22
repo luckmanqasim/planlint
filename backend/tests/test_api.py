@@ -65,9 +65,13 @@ class ApiFakeRepository(FakeRepository):
             "clauses": [],
         }
 
-    async def set_document_manual_scale(self, document_id, scale_text) -> None:
-        self.documents[document_id]["manual_scale_text"] = scale_text
+    async def reset_document_ingestion(self, document_id) -> None:
         self.documents[document_id]["ingested"] = False
+        self.sheets = {s: row for s, row in self.sheets.items() if row["document_id"] != document_id}
+
+    async def set_document_manual_scale(self, document_id, scale_text) -> None:
+        await self.reset_document_ingestion(document_id)
+        self.documents[document_id]["manual_scale_text"] = scale_text
 
 
 @pytest.fixture
@@ -236,6 +240,46 @@ async def test_scale_patch_validates(client):
     document = await app.state.repo.get_document(document_id)
     assert document["manual_scale_text"] == '1/4" = 1\'-0"'
     assert document["ingested"] is False
+
+
+async def _upload(http, kind: str) -> tuple[str, str]:
+    project = (await http.post("/projects", json={"name": "P"})).json()
+    upload = await http.post(
+        f"/projects/{project['id']}/documents",
+        params={"kind": kind},
+        files={"file": (f"{kind}.pdf", b"%PDF-1.4", "application/pdf")},
+    )
+    return project["id"], upload.json()["id"]
+
+
+async def test_reingest_queues_a_floor_plan_for_the_next_run(client):
+    """A drawing ingested before the link graph existed has no text layer; asking to
+    re-read it resets its ingestion so the next verification run rebuilds it."""
+    http, app = client
+    _project_id, document_id = await _upload(http, "floorplan")
+    assert (await app.state.repo.get_document(document_id))["ingested"] is True
+
+    response = await http.post(f"/documents/{document_id}/reingest")
+
+    assert response.status_code == 200
+    assert (await app.state.repo.get_document(document_id))["ingested"] is False
+
+
+async def test_reingest_refuses_a_codebook(client):
+    """Re-reading a codebook would drop its clauses and cached constraints — not
+    what a missing drawing text layer calls for."""
+    http, app = client
+    _project_id, document_id = await _upload(http, "codebook")
+
+    response = await http.post(f"/documents/{document_id}/reingest")
+
+    assert response.status_code == 422
+    assert (await app.state.repo.get_document(document_id))["ingested"] is True
+
+
+async def test_reingest_unknown_document(client):
+    http, _ = client
+    assert (await http.post("/documents/doc-missing/reingest")).status_code == 404
 
 
 # ------------------------------------------------------------- link graph API

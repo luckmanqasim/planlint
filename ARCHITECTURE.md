@@ -231,6 +231,7 @@ data dir.
 | `GET /projects/{id}/results?run_id=` | sheets/assets/clauses/verdicts for a run |
 | `GET /documents/{id}/pdf` | serve original PDF for the viewer |
 | `PATCH /documents/{id}/scale` | set a manual drawing scale (overrides detection) |
+| `POST /documents/{id}/reingest` | re-read a floor plan on the next run — for a drawing ingested before its text layer existed (codebooks are refused) |
 | `GET /sheets/{id}/annotations` | the sheet's text layer, each annotation with its links in and out |
 | `GET /assets/{id}/context` | an asset's evidence (resolved to source nodes), links, detail chain, sheet references, cited clauses, and the parameters whose strong sources disagree |
 | `GET /annotations/{id}` | one annotation with its resolved links |
@@ -277,7 +278,9 @@ and clause ids across five labels.
 **Method groups**
 - Projects/documents: `create_project`, `get_project`, `delete_project`,
   `list_projects`, `create_document`, `get_documents`, `delete_document`,
-  `set_document_manual_scale`, `mark_ingested`.
+  `reset_document_ingestion` (clears a floor plan's sheets, assets, text layer and
+  definitions so the next run re-ingests it cleanly), `set_document_manual_scale`
+  (a reset plus the scale), `mark_ingested`.
 - Sheets/assets: `create_sheet` (stores `sheet_number`/`title`), `set_sheet_scale`,
   `get_sheet`, `upsert_assets`, `update_asset_measurements` (detail-harvest enrich),
   `get_assets`.

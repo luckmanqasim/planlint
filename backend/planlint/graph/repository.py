@@ -303,10 +303,10 @@ class GraphRepository:
         await self._run("MATCH (d:Document {id: $id}) DETACH DELETE d", id=document_id)
         return rows[0]
 
-    async def set_document_manual_scale(self, document_id: str, scale_text: str) -> None:
-        """Store a user-entered scale and force re-ingestion: the document's sheets,
-        assets (with all verdict edges), details, annotations and parsed definitions
-        are removed first, so the re-ingest starts clean instead of orphaning or
+    async def reset_document_ingestion(self, document_id: str) -> None:
+        """Force a floor plan to be ingested again on the next run: its sheets, assets
+        (with all verdict edges), details, annotations and parsed definitions are
+        removed first, so the re-ingest starts clean instead of orphaning or
         duplicating them. Specs survive — they are re-MERGEd by code."""
         await self._run(
             "MATCH (:Document {id: $id})-[:HAS_SHEET]->(:Sheet)-[:CONTAINS]->(a:PhysicalAsset) "
@@ -321,9 +321,13 @@ class GraphRepository:
         await self._run(
             "MATCH (:Document {id: $id})-[:HAS_SHEET]->(s:Sheet) DETACH DELETE s", id=document_id
         )
+        await self._run("MATCH (d:Document {id: $id}) SET d.ingested = false", id=document_id)
+
+    async def set_document_manual_scale(self, document_id: str, scale_text: str) -> None:
+        """Store a user-entered scale and force a clean re-ingestion with it."""
+        await self.reset_document_ingestion(document_id)
         await self._run(
-            "MATCH (d:Document {id: $id}) "
-            "SET d.manual_scale_text = $scale_text, d.ingested = false",
+            "MATCH (d:Document {id: $id}) SET d.manual_scale_text = $scale_text",
             id=document_id,
             scale_text=scale_text,
         )

@@ -98,6 +98,12 @@ export const api = {
       json<Results>(r),
     ),
 
+  /** Queue a floor plan to be read again on the next verification run. */
+  reingestDocument: (documentId: string) =>
+    fetch(`${API_URL}/documents/${documentId}/reingest`, { method: "POST" }).then((r) =>
+      json<{ status: string }>(r),
+    ),
+
   setDocumentScale: (documentId: string, scaleText: string) =>
     fetch(`${API_URL}/documents/${documentId}/scale`, {
       method: "PATCH",

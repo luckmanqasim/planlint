@@ -443,6 +443,18 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
     });
   }
 
+  // A drawing ingested before the text layer existed: re-read it, then verify.
+  async function rereadDrawing() {
+    if (!sheet) return;
+    try {
+      await api.reingestDocument(sheet.document_id);
+      setError(null);
+      await verify();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
   async function submitScale() {
     if (!sheet || !scaleInput.trim()) return;
     try {
@@ -802,6 +814,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                   selectText(annotation);
                   focusOn(annotation.bbox);
                 }}
+                onReread={running ? undefined : rereadDrawing}
               />
             )}
           </div>
