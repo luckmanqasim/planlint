@@ -13,9 +13,11 @@ from planlint.api.runs import RunManager
 from planlint.config import settings
 
 
-def create_app(repo=None, embedder=None) -> FastAPI:
+def create_app(repo=None, embedder=None, agent_model=None) -> FastAPI:
     """Build the FastAPI app. Pass `repo`/`embedder` to inject fakes in tests;
-    leave them None and the lifespan wires the real Neo4j driver and embedder."""
+    leave them None and the lifespan wires the real Neo4j driver and embedder.
+    `agent_model` injects the model the review agents run on (tests pass a
+    scripted FunctionModel); left None, settings decide."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -47,6 +49,7 @@ def create_app(repo=None, embedder=None) -> FastAPI:
             await driver.close()
 
     app = FastAPI(title="PlanLint", version="0.1.0", lifespan=lifespan)
+    app.state.agent_model = agent_model
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[origin.strip() for origin in settings.cors_origins.split(",")],

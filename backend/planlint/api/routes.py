@@ -14,10 +14,11 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
+from planlint.agents.explainer import AgentFailed, explain_asset, explain_offline
 from planlint.config import settings
 from planlint.ingest.vector_geometry import parse_scale
 from planlint.link.evidence import disagreements
-from planlint.models import MeasurementEvidence, RunEvent
+from planlint.models import Cited, Explanation, MeasurementEvidence, RunEvent
 from planlint.verify.pipeline import run_full
 
 router = APIRouter()
@@ -247,6 +248,81 @@ async def search_project(project_id: str, request: Request, q: str = "", limit: 
     # ONNX inference is sync CPU-bound; keep it off the event loop.
     embedding = await asyncio.to_thread(embedder.embed_one, query) if embedder is not None else None
     return await repo.search(project_id, query, embedding, max(1, min(limit, 50)))
+
+
+def _agent_model(request: Request):
+    """The model review agents run on: an injected one (tests); none in offline mode
+    or with agents off (the deterministic composers answer); else the configured one."""
+    injected = getattr(request.app.state, "agent_model", None)
+    if injected is not None:
+        return injected
+    if settings.planlint_offline_sample or not settings.planlint_agents:
+        return None
+    return settings.planlint_agent_model or settings.planlint_text_model
+
+
+async def _cited(repo, items: list[Cited]) -> list[dict]:
+    refs = {ref["id"]: ref for ref in await repo.nodes_by_ids([c for item in items for c in item.cites])}
+    return [{"text": item.text, "cites": [refs[c] for c in item.cites if c in refs]} for item in items]
+
+
+async def _explanation_payload(repo, run: dict, *, cached: bool, degraded: str | None = None) -> dict:
+    explanation = Explanation.model_validate(run["output"])
+    return {
+        "explanation": {
+            "summary": explanation.summary,
+            "points": await _cited(repo, explanation.points),
+            "checks": await _cited(repo, explanation.checks),
+        },
+        "agent_run_id": run["id"],
+        "model": run["model"],
+        "lookups": sum(1 for step in run["steps"] if step["kind"] == "tool"),
+        "cached": cached,
+        "offline": run["status"] == "offline",
+        "degraded": degraded,
+    }
+
+
+@router.post("/assets/{asset_id}/explain")
+async def explain(asset_id: str, request: Request, refresh: bool = False):
+    """Why an asset got its verdicts, every point cited — written by the explainer
+    agent, or offline by the deterministic composer. Cached per verification run."""
+    repo = _repo(request)
+    project_id = (await repo.node_projects([asset_id])).get(asset_id)
+    if project_id is None or await repo.asset_context(asset_id) is None:
+        raise HTTPException(404, "asset not found")
+    verification_run = await repo.latest_run_id(project_id)
+    model = _agent_model(request)
+    cached = None if refresh else await repo.cached_explanation(asset_id, verification_run)
+    # An explanation written offline is re-written once a model is available.
+    if cached is not None and not (model is not None and cached["status"] == "offline"):
+        return await _explanation_payload(repo, cached, cached=True)
+
+    degraded = None
+    run = None
+    if model is not None:
+        try:
+            _explanation, run = await explain_asset(
+                asset_id, repo=repo, project_id=project_id, embedder=request.app.state.embedder, model=model,
+            )
+        except AgentFailed as failure:
+            await repo.save_agent_run(failure.run)
+            degraded = f"The explainer failed ({failure}); this was written without AI."
+    if run is None:
+        _explanation, run = await explain_offline(asset_id, repo=repo, project_id=project_id)
+    await repo.save_agent_run(run)
+    await repo.link_explanation(asset_id, run.id, verification_run)
+    return await _explanation_payload(repo, run.model_dump(mode="json"), cached=False, degraded=degraded)
+
+
+@router.get("/agent-runs/{run_id}")
+async def agent_run(run_id: str, request: Request):
+    """One agent run's trajectory: the tool calls it made and what each found, the
+    corrections its validators forced, its answer, model and usage."""
+    run = await _repo(request).get_agent_run(run_id)
+    if run is None:
+        raise HTTPException(404, "agent run not found")
+    return run
 
 
 @router.get("/documents/{document_id}/pdf")

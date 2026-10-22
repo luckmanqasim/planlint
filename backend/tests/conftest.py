@@ -510,6 +510,13 @@ class FakeRepository:
         return regulation_id in self.extracted
 
     # -- verdicts
+    async def latest_run_id(self, project_id: str) -> str | None:
+        for v in reversed(self.verdicts):
+            row = self.assets.get(v["asset_id"])
+            if row is not None and self._project_of(row) == project_id:
+                return v["run_id"]
+        return None
+
     async def write_verdict(self, asset_id, regulation_id, run_id, result: CheckResult) -> None:
         self.verdicts.append(
             {

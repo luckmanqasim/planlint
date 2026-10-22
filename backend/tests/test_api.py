@@ -391,3 +391,88 @@ async def test_sample_variants(client):
     assert linked.status_code == 201
     assert files_of(linked.json()["id"]) == ["ada_excerpt.pdf", "sample_drawing_set.pdf"]
     assert (await http.post("/projects/sample", params={"variant": "nope"})).status_code == 422
+
+
+# ------------------------------------------------------------------- agents
+
+
+async def _agent_client(tmp_path, monkeypatch, model):
+    """A client whose agents run on `model` (a scripted FunctionModel)."""
+    from planlint.config import settings
+
+    monkeypatch.setattr(settings, "planlint_data_dir", tmp_path)
+    app = create_app(repo=ApiFakeRepository(), embedder=FakeEmbedder(), agent_model=model)
+    return app
+
+
+async def _seed_agents(app):
+    from tests.agent_fixtures import PROJECT, seed_linked_project
+
+    await app.state.repo.create_project(PROJECT, "Agents")
+    await seed_linked_project(app.state.repo)
+
+
+async def test_explain_offline_then_cached(client):
+    http, app = client
+    await _seed_agents(app)
+
+    first = (await http.post("/assets/asset-d2/explain")).json()
+    assert (first["offline"], first["cached"], first["degraded"]) == (True, False, None)
+    assert "held for review" in first["explanation"]["summary"]
+    cites = first["explanation"]["checks"][0]["cites"]
+    assert {c["id"] for c in cites} >= {"def-d2", "ann-dim"} and all("label" in c for c in cites)
+
+    second = (await http.post("/assets/asset-d2/explain")).json()
+    assert second["cached"] is True and second["agent_run_id"] == first["agent_run_id"]
+
+
+async def test_explain_unknown_or_non_asset_is_404(client):
+    http, app = client
+    await _seed_agents(app)
+    assert (await http.post("/assets/nope/explain")).status_code == 404
+    assert (await http.post("/assets/ann-note/explain")).status_code == 404
+
+
+async def test_explain_with_an_injected_agent(tmp_path, monkeypatch):
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+
+    calls = []
+
+    def model_fn(messages, info):
+        calls.append(1)
+        if len(calls) == 1:
+            return ModelResponse(parts=[ToolCallPart("open_asset", {"asset_id": "asset-d2"})])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {
+            "summary": "D2 was held for review: the schedule says 36 in, the dimension line 30 in.",
+            "points": [{"text": "The dimension line reads 2'-6\".", "cites": ["ann-dim"]}],
+        })])
+
+    app = await _agent_client(tmp_path, monkeypatch, FunctionModel(model_fn))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        async with app.router.lifespan_context(app):
+            await _seed_agents(app)
+            body = (await http.post("/assets/asset-d2/explain")).json()
+            assert (body["offline"], body["cached"], body["lookups"]) == (False, False, 1)
+            assert body["explanation"]["points"][0]["cites"][0]["id"] == "ann-dim"
+
+            run = (await http.get(f"/agent-runs/{body['agent_run_id']}")).json()
+            assert [step["kind"] for step in run["steps"]] == ["tool", "answer"]
+            assert (await http.get("/agent-runs/agentrun-missing")).status_code == 404
+
+
+async def test_explain_degrades_to_offline_when_the_agent_fails(tmp_path, monkeypatch):
+    from pydantic_ai.models.function import FunctionModel
+
+    def broken(messages, info):
+        raise RuntimeError("provider unavailable")
+
+    app = await _agent_client(tmp_path, monkeypatch, FunctionModel(broken))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        async with app.router.lifespan_context(app):
+            await _seed_agents(app)
+            response = await http.post("/assets/asset-d2/explain")
+            assert response.status_code == 200
+            body = response.json()
+            assert body["offline"] is True and "provider unavailable" in body["degraded"]
+            assert any(run["status"] == "failed" for run in app.state.repo.agent_runs.values())
