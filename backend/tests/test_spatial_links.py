@@ -107,9 +107,14 @@ async def test_ai_links_never_become_evidence(tmp_path, fake_repo, monkeypatch):
         return []
 
     def propose(messages, info):
-        prompt = str(messages[-1].parts[-1].content)
+        # First look around the glazing note, then link it to the door the tool found.
+        prompt = str(messages[0].parts[-1].content)
         glazing = re.search(r"^(ann-\w+) \| \w+ \| .* \| TEMPERED GLAZING", prompt, re.M).group(1)
-        door = re.search(r"^(asset-\w+) \| door \|", prompt, re.M).group(1)
+        returns = [p for m in messages for p in m.parts if getattr(p, "part_kind", "") == "tool-return"]
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart(
+                "elements_near", {"annotation_id": glazing, "radius_pt": 200})])
+        door = next(e["id"] for e in returns[-1].content["elements"] if e["type"] == "door")
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {
             "links": [{"annotation_id": glazing, "target_id": door, "kind": "ANNOTATES",
                        "rationale": "glazing note beside D1"}],

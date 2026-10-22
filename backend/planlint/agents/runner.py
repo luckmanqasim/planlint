@@ -35,7 +35,7 @@ def model_label(model) -> str:
 async def run_agent(
     agent: Agent,
     prompt: str,
-    deps: SetTools,
+    deps: SetTools | Any,  # anything carrying `project_id` and a `recorder`
     *,
     name: str,
     subject: str,

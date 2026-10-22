@@ -421,6 +421,14 @@ async def test_agent_runs_and_explanations_round_trip(repo, project_id):
     assert (await repo.cached_explanation(asset_id, "run-A"))["id"] == run.id
     assert await repo.cached_explanation(asset_id, "run-B") is None
 
+    from planlint.models import Link, LinkKind, LinkMethod
+    await repo.save_links([Link(source_id=graph["note"].id, source_label="Annotation", target_id=asset_id,
+                                target_label="PhysicalAsset", kind=LinkKind.MENTIONS, method=LinkMethod.AI,
+                                confidence=0.7, rationale="names D2", agent_run_id=run.id)])
+    context = await repo.asset_context(asset_id)
+    ai = next(lk for lk in context["links"] if lk["method"] == "ai")
+    assert ai["agent_run_id"] == run.id
+
     await repo.delete_project(project_id)
     assert await repo.get_agent_run(run.id) is None
 

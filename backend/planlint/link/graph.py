@@ -6,8 +6,9 @@ its assets (with their finalized measurement evidence) and its vector geometry. 
 page-local linkers run there and then. What spans the document waits: general notes
 apply to every element of their types across all sheets (`finish`), callouts link to
 the details the resolver localized (`add_details`), and the AI linker reads what the
-rules left unlinked (`ai_link`). `persist` writes annotations and definitions (with
-embeddings on the prose, for search) and then every link, deduplicated.
+rules left unlinked (`ai_link`), keeping each of its runs as provenance. `persist`
+writes annotations and definitions (with embeddings on the prose, for search), the
+AI linker's runs, and then every link, deduplicated.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from planlint.link.linkers import (
     link_topology,
 )
 from planlint.models import (
+    AgentRun,
     Annotation,
     AnnotationRole as R,
     Detail,
@@ -103,13 +105,17 @@ class DocumentLinks:
         sheet_ids_by_number: Mapping[str, str],
         definitions: DefinitionIndex,
         spec_ids: Mapping[str, str],
+        *,
+        project_id: str = "",
     ):
         self.document_id = document_id
+        self.project_id = project_id
         self.sheet_ids_by_number = dict(sheet_ids_by_number)
         self.definitions = definitions
         self.spec_ids = dict(spec_ids)
         self.pages: list[PageArtifacts] = []
         self.links: list[Link] = []
+        self.agent_runs: list[AgentRun] = []  # the AI linker's trajectories
 
     def add_page(self, page: PageArtifacts) -> None:
         """Run the page-local linkers. Tags, references and mentions link on any
@@ -187,10 +193,11 @@ class DocumentLinks:
         for page in self.pages:
             if not page.assets:
                 continue
-            links, roles = await propose_links(
+            links, roles, runs = await propose_links(
                 page.annotations, page.assets, self.definitions.all(), page.primitives, model,
-                linked=linked,
+                linked=linked, project_id=self.project_id, sheet_id=page.sheet_id,
             )
+            self.agent_runs += runs
             if roles:
                 page.annotations = [
                     a.model_copy(update={"role": roles[a.id], "role_source": "ai"}) if a.id in roles else a
@@ -225,7 +232,10 @@ class DocumentLinks:
                 else None
             )
             await repo.save_definitions(self.document_id, definitions, vectors)
+        for run in self.agent_runs:  # before the links that name them
+            await repo.save_agent_run(run)
         links = dedupe_links(self.links)
         if links:
             await repo.save_links(links)
-        return {"annotations": annotations, "definitions": len(definitions), "links": len(links)}
+        return {"annotations": annotations, "definitions": len(definitions), "links": len(links),
+                "agent_runs": len(self.agent_runs)}

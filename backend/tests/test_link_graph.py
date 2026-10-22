@@ -113,14 +113,19 @@ async def test_ai_link_adds_grounded_links_applies_roles_and_never_touches_evide
     odd = Annotation(id="ann-odd", sheet_id="sheet-1", page_number=0, text="ISSUED FOR PERMIT",
                      bbox=(40, 700, 120, 709), role=R.OTHER)
 
+    calls = []
+
     def model_fn(messages, info):
+        calls.append(1)
+        if len(calls) == 1:  # look around the note first
+            return ModelResponse(parts=[ToolCallPart("elements_near", {"annotation_id": "ann-note"})])
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {
             "links": [{"annotation_id": "ann-note", "target_id": "asset-d1", "kind": "ANNOTATES",
                        "rationale": "glazing note beside D1"}],
             "roles": [{"annotation_id": "ann-odd", "role": "title_block"}],
         })])
 
-    graph = DocumentLinks("doc-1", {}, DefinitionIndex(), {})
+    graph = DocumentLinks("doc-1", {}, DefinitionIndex(), {}, project_id="proj-1")
     graph.add_page(page([note, odd], [door]))
     graph.finish()
     before = [e.model_copy() for e in door.evidence]
@@ -130,3 +135,38 @@ async def test_ai_link_adds_grounded_links_applies_roles_and_never_touches_evide
     relabelled = next(a for a in graph.pages[0].annotations if a.id == "ann-odd")
     assert (relabelled.role, relabelled.role_source) == (R.TITLE_BLOCK, "ai")
     assert door.evidence == before
+    assert [(run.agent, run.subject, run.project_id) for run in graph.agent_runs] == [
+        ("linker", "sheet-1", "proj-1")
+    ]
+    assert ai[0].agent_run_id == graph.agent_runs[0].id
+
+
+async def test_persist_saves_linker_runs_before_their_links(fake_repo, fake_embedder):
+    door = PhysicalAsset(id="asset-d1", type=T.DOOR, label="D1", bbox=(300, 200, 310, 236))
+    note = Annotation(id="ann-note", sheet_id="sheet-1", page_number=0, text="TEMPERED GLAZING",
+                      bbox=(320, 240, 400, 249), role=R.NOTE)
+    calls = []
+
+    def model_fn(messages, info):
+        calls.append(1)
+        if len(calls) == 1:
+            return ModelResponse(parts=[ToolCallPart("elements_near", {"annotation_id": "ann-note"})])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {
+            "links": [{"annotation_id": "ann-note", "target_id": "asset-d1", "kind": "ANNOTATES",
+                       "rationale": "glazing note beside D1"}],
+        })])
+
+    fake_repo.documents["doc-1"] = {"id": "doc-1", "project_id": "proj-1", "kind": "floorplan"}
+    await fake_repo.create_sheet("sheet-1", "doc-1", 0, 612, 792, None, None)
+    await fake_repo.upsert_assets("sheet-1", [door])
+    graph = DocumentLinks("doc-1", {}, DefinitionIndex(), {}, project_id="proj-1")
+    graph.add_page(page([note], [door]))
+    graph.finish()
+    await graph.ai_link(FunctionModel(model_fn))
+    counts = await graph.persist(fake_repo, fake_embedder)
+
+    run_id = graph.agent_runs[0].id
+    assert fake_repo.agent_runs[run_id]["agent"] == "linker"
+    stored = fake_repo.links[("ann-note", "asset-d1", "ANNOTATES")]
+    assert stored["agent_run_id"] == run_id
+    assert counts["agent_runs"] == 1

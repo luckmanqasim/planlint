@@ -483,6 +483,7 @@ async def ingest_floorplan(
         doc_links = DocumentLinks(
             document_id, sheet_ids_by_number, definition_index,
             {code: spec.id for code, spec in spec_index.items()},
+            project_id=document.get("project_id", ""),
         )
         opening_marks = (
             frozenset(schedule_index) | definition_index.keys("door") | definition_index.keys("window")
