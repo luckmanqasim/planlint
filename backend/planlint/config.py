@@ -55,6 +55,12 @@ class Settings(BaseSettings):
     # drawing). Real mode only; off → the rules' links alone.
     planlint_ai_linking: bool = True
 
+    # Review agents: explain an asset's verdicts, answer questions about the set,
+    # learn a drawing set's tag conventions. Read-only tools; never a verdict.
+    # Off (or offline mode) → the deterministic composers answer instead.
+    planlint_agents: bool = True
+    planlint_agent_model: str = ""  # empty → the text model
+
     # Pages per Docling conversion chunk. Docling's parse backend transiently
     # commits ~2 GB per page IN FLIGHT (all pages of one convert are held until
     # it completes), so this directly sets peak memory: 2 pages ≈ 6.5 GB peak,

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import uuid
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -289,6 +289,7 @@ class Link(BaseModel):
     method: LinkMethod
     confidence: float = 1.0
     rationale: str = ""  # why, in a sentence (AI links carry the model's stated reason)
+    agent_run_id: str | None = None  # the agent run that proposed it (AI links only)
 
 
 class RegulationClause(BaseModel):
@@ -344,3 +345,62 @@ class RunSummary(BaseModel):
     run_id: str
     counts: dict[str, int] = Field(default_factory=dict)  # VerdictType value -> count
     errors: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------- agents
+
+
+class AgentStep(BaseModel):
+    """One step of an agent run: a tool call (what it looked at and found), a
+    correction a validator forced, or the final answer."""
+
+    kind: Literal["tool", "retry", "answer"]
+    tool: str = ""
+    args: dict[str, Any] = Field(default_factory=dict)
+    summary: str = ""  # what the step found, in a line
+    seen: list[str] = Field(default_factory=list)  # node ids the step returned
+
+
+class AgentRun(BaseModel):
+    """An agent's trajectory, kept as provenance: every tool call it made, every
+    correction the validators forced, its output, the model and the cost. Agents
+    read and explain; this record is how a reviewer audits what they read."""
+
+    id: str = Field(default_factory=lambda: _new_id("agentrun"))
+    project_id: str
+    agent: Literal["explainer", "ask", "linker", "conventions"]
+    subject: str  # the asset, question, sheet or document the run was about
+    model: str  # model name, or "offline" for a deterministic composer
+    status: Literal["ok", "failed", "offline"] = "ok"
+    steps: list[AgentStep] = Field(default_factory=list)
+    output: dict[str, Any] = Field(default_factory=dict)
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    started_at: str = ""
+    finished_at: str = ""
+
+
+class Cited(BaseModel):
+    """A sentence an agent wrote, with the graph nodes it rests on."""
+
+    text: str = Field(max_length=280)
+    cites: list[str] = Field(min_length=1, max_length=6)
+
+
+class Explanation(BaseModel):
+    """Why an asset got its verdicts, and what to check on the drawing — every
+    point cited. Advisory: the verdicts themselves are the checker's."""
+
+    summary: str = Field(max_length=400)
+    points: list[Cited] = Field(default_factory=list, max_length=6)
+    checks: list[Cited] = Field(default_factory=list, max_length=5)
+
+
+class Answer(BaseModel):
+    """An answer to a question about the drawing set, with its citations;
+    `found=False` is an honest "the drawings don't say"."""
+
+    answer: str = Field(max_length=900)
+    cites: list[str] = Field(default_factory=list, max_length=12)
+    found: bool = True

@@ -63,6 +63,8 @@ class FakeRepository:
         self.definitions: dict[str, dict] = {}
         self.specs: dict[str, dict] = {}  # spec id -> row (specs are definitions too)
         self.links: dict[tuple[str, str, str], dict] = {}  # (source, target, kind) -> link
+        self.agent_runs: dict[str, dict] = {}
+        self.explained: list[dict] = []  # {asset_id, agent_run_id, verification_run}
 
     # -- documents
     async def get_documents(self, project_id: str) -> list[dict]:
@@ -271,7 +273,7 @@ class FakeRepository:
                 if raw is not None:
                     out.append({"kind": kind, "direction": direction, "method": lk["method"],
                                 "confidence": lk["confidence"], "rationale": lk["rationale"],
-                                "node": node_ref(raw)})
+                                "agent_run_id": lk.get("agent_run_id"), "node": node_ref(raw)})
         return out
 
     @staticmethod
@@ -363,6 +365,64 @@ class FakeRepository:
         sources += [t for t, k in out_to if k == "DEFINED_BY"]
         cited = sorted({t for (s, t, k) in self.links if k == "CITES" and s in sources})
         return {"terms": terms, "regulation_ids": cited}
+
+    async def asset_verdicts(self, asset_id, run_id=None) -> list[dict]:
+        rows = [v for v in self.verdicts if v["asset_id"] == asset_id]
+        if run_id is None and rows:
+            run_id = rows[-1]["run_id"]  # written last = latest
+        return sorted(
+            ({"verdict": v["verdict"], "run_id": v["run_id"], "measured": v["measured"],
+              "required": v["required"], "reason": v["reason"], "regulation_id": v["regulation_id"],
+              "clause_id": self.clauses.get(v["regulation_id"], {}).get("clause_id")}
+             for v in rows if v["run_id"] == run_id),
+            key=lambda v: v["clause_id"] or "",
+        )
+
+    def _row_of(self, node_id: str) -> dict | None:
+        for store in (self.annotations, self.assets, self.definitions, self.specs, self.sheets, self.clauses):
+            if node_id in store:
+                return store[node_id]
+        detail = next((d for d in self.details if d.get("id") == node_id), None)
+        if detail is not None:
+            sheet = next((s for s, r in self.sheets.items() if r.get("sheet_number") == detail["sheet_number"]), None)
+            return {**detail, "sheet_id": sheet}
+        return None
+
+    async def node_projects(self, ids) -> dict[str, str]:
+        out = {}
+        for node_id in dict.fromkeys(ids):
+            row = self._row_of(node_id)
+            project = self._project_of(row) if row is not None else None
+            if project:
+                out[node_id] = project
+        return out
+
+    async def nodes_by_ids(self, ids) -> list[dict]:
+        return [node_ref(raw) for i in dict.fromkeys(ids) if (raw := self._raw(i)) is not None]
+
+    async def definition_context(self, definition_id) -> dict | None:
+        row = self.definitions.get(definition_id) or self.specs.get(definition_id)
+        if row is None:
+            return None
+        keys = ("id", "kind", "key", "title", "text", "applies_to", "citations", "sheet_id", "document_id")
+        definition = {k: row.get(k) for k in keys}
+        definition["fields"] = row.get("fields") or {}
+        return {"definition": definition, "links": self._links_of(definition_id)}
+
+    async def save_agent_run(self, run) -> None:
+        self.agent_runs[run.id] = run.model_dump(mode="json")
+
+    async def get_agent_run(self, run_id) -> dict | None:
+        return self.agent_runs.get(run_id)
+
+    async def link_explanation(self, asset_id, agent_run_id, verification_run) -> None:
+        self.explained.append({"asset_id": asset_id, "agent_run_id": agent_run_id,
+                               "verification_run": verification_run or ""})
+
+    async def cached_explanation(self, asset_id, verification_run) -> dict | None:
+        hits = [e for e in self.explained
+                if e["asset_id"] == asset_id and e["verification_run"] == (verification_run or "")]
+        return self.agent_runs.get(hits[-1]["agent_run_id"]) if hits else None
 
     async def clauses_by_ids(self, ids) -> list[dict]:
         return sorted(

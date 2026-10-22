@@ -393,6 +393,38 @@ async def _crowd_with_decoy_projects(repo: GraphRepository, query: str, n: int =
     return ids
 
 
+async def test_agent_runs_and_explanations_round_trip(repo, project_id):
+    from planlint.models import AgentRun, AgentStep
+
+    seeded = await seed_project(repo, project_id)
+    graph = await _seed_links(repo, seeded)
+    asset_id, clause_id = seeded["asset"].id, seeded["child"].id
+    fail = CheckResult(verdict=VerdictType.VIOLATES, measured=30.0, required=">= 32 in", reason="30 < 32")
+    await repo.write_verdict(asset_id, clause_id, "run-A", fail)
+    verdicts = await repo.asset_verdicts(asset_id)
+    assert [(v["verdict"], v["clause_id"], v["run_id"]) for v in verdicts] == [("VIOLATES", "404.2.3", "run-A")]
+
+    assert await repo.node_projects([asset_id, graph["note"].id, "nope"]) == {
+        asset_id: project_id, graph["note"].id: project_id,
+    }
+    refs = await repo.nodes_by_ids([graph["note"].id, "nope", asset_id])
+    assert [(r["label"], r["id"]) for r in refs] == [("Annotation", graph["note"].id), ("PhysicalAsset", asset_id)]
+    definition = await repo.definition_context(graph["row"].id)
+    assert definition["definition"]["fields"] == {"SIZE": "2'-6\"x7'-0\""}
+
+    run = AgentRun(project_id=project_id, agent="explainer", subject=asset_id, model="m",
+                   steps=[AgentStep(kind="tool", tool="open_asset", seen=[asset_id])],
+                   output={"summary": "too narrow"})
+    await repo.save_agent_run(run)
+    assert (await repo.get_agent_run(run.id))["steps"][0]["seen"] == [asset_id]
+    await repo.link_explanation(asset_id, run.id, "run-A")
+    assert (await repo.cached_explanation(asset_id, "run-A"))["id"] == run.id
+    assert await repo.cached_explanation(asset_id, "run-B") is None
+
+    await repo.delete_project(project_id)
+    assert await repo.get_agent_run(run.id) is None
+
+
 async def test_vector_search_is_scoped_before_ranking(repo, project_id):
     # The same codebook in many projects (or simply closer clauses elsewhere) must
     # never crowd a project's own clauses out of its retrieval: the project is

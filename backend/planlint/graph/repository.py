@@ -16,6 +16,7 @@ from neo4j import AsyncDriver
 
 from planlint.config import settings
 from planlint.models import (
+    AgentRun,
     Annotation,
     CheckResult,
     Constraint,
@@ -39,6 +40,14 @@ _LINK_KINDS: list[str] = [kind.value for kind in LinkKind]
 _REF_LABEL_ORDER = ("Annotation", "PhysicalAsset", "Definition", "Detail", "Sheet", "Regulation")
 _BATCH = 1000  # rows per UNWIND write
 _RRF_K = 60  # reciprocal-rank-fusion constant (search)
+# The labels an agent tool may open by id, one OPTIONAL MATCH each (every label has
+# a unique id constraint, so each matches at most one node).
+_ID_LOOKUP = (
+    "OPTIONAL MATCH (n1:Annotation {id: nid}) OPTIONAL MATCH (n2:PhysicalAsset {id: nid}) "
+    "OPTIONAL MATCH (n3:Definition {id: nid}) OPTIONAL MATCH (n4:Detail {id: nid}) "
+    "OPTIONAL MATCH (n5:Sheet {id: nid}) OPTIONAL MATCH (n6:Regulation {id: nid}) "
+    "WITH nid, coalesce(n1, n2, n3, n4, n5, n6) AS n WHERE n IS NOT NULL "
+)
 _LUCENE_SPECIAL = re.compile(r'([+\-!(){}\[\]^"~*?:\\/]|&&|\|\|)')
 
 
@@ -56,7 +65,8 @@ def _node(var: str) -> str:
 def _link_rows(var: str) -> str:
     """Every link edge into and out of `var`, each with its far end as a node."""
     edge = (
-        "kind: type(r), method: r.method, confidence: r.confidence, rationale: r.rationale"
+        "kind: type(r), method: r.method, confidence: r.confidence, rationale: r.rationale, "
+        "agent_run_id: r.agent_run_id"
     )
     return (
         f"[({var})-[r]->(t) WHERE type(r) IN $kinds | {{{edge}, direction: 'out', node: {_node('t')}}}] + "
@@ -109,6 +119,14 @@ def _links(rows: list[dict]) -> list[dict]:
     return [{**row, "node": node_ref(row["node"])} for row in rows]
 
 
+def _agent_run(raw: dict) -> dict:
+    return {
+        **raw,
+        "steps": json.loads(raw.get("steps") or "[]"),
+        "output": json.loads(raw.get("output") or "{}"),
+    }
+
+
 def _batches(rows: Sequence[dict], size: int = _BATCH) -> Iterator[list[dict]]:
     for start in range(0, len(rows), size):
         yield list(rows[start:start + size])
@@ -145,7 +163,7 @@ class GraphRepository:
     async def init_schema(self) -> None:
         for label in (
             "Project", "Document", "Sheet", "PhysicalAsset", "Regulation", "Constraint",
-            "Spec", "Detail", "Annotation", "Definition",
+            "Spec", "Detail", "Annotation", "Definition", "AgentRun",
         ):
             await self._run(
                 f"CREATE CONSTRAINT {label.lower()}_id IF NOT EXISTS "
@@ -224,7 +242,7 @@ class GraphRepository:
         )
         await self._delete_owned(
             ("Annotation", "Definition", "Spec", "Detail", "PhysicalAsset", "Sheet",
-             "Regulation", "Document"),
+             "Regulation", "Document", "AgentRun"),
             "project_id", project_id,
         )
         await self._run("MATCH (p:Project {id: $pid}) DETACH DELETE p", pid=project_id)
@@ -673,7 +691,7 @@ class GraphRepository:
                 {
                     "source_id": lk.source_id, "target_id": lk.target_id,
                     "method": lk.method.value, "confidence": lk.confidence,
-                    "rationale": lk.rationale,
+                    "rationale": lk.rationale, "agent_run_id": lk.agent_run_id,
                 }
             )
         for (kind, source_label, target_label), rows in groups.items():
@@ -683,7 +701,8 @@ class GraphRepository:
                     f"MATCH (s:{source_label} {{id: l.source_id}}) "
                     f"MATCH (t:{target_label} {{id: l.target_id}}) "
                     f"MERGE (s)-[r:{kind}]->(t) "
-                    "SET r.method = l.method, r.confidence = l.confidence, r.rationale = l.rationale",
+                    "SET r.method = l.method, r.confidence = l.confidence, r.rationale = l.rationale, "
+                    "r.agent_run_id = l.agent_run_id",
                     links=batch,
                 )
 
@@ -836,6 +855,116 @@ class GraphRepository:
             if text and text not in terms:
                 terms.append(text[:120])
         return {"terms": terms, "regulation_ids": sorted(set(row["cited"]))}
+
+    async def asset_verdicts(self, asset_id: str, run_id: str | None = None) -> list[dict]:
+        """The checker's verdicts for one asset, each with its clause — one run's,
+        the latest by default."""
+        rows = await self._run(
+            "MATCH (a:PhysicalAsset {id: $id})-[v]->(r:Regulation) "
+            "WHERE v.run_id IS NOT NULL AND ($run_id IS NULL OR v.run_id = $run_id) "
+            "RETURN type(v) AS verdict, v.run_id AS run_id, v.checked_at AS checked_at, "
+            "v.measured AS measured, v.required AS required, v.reason AS reason, "
+            "r.id AS regulation_id, r.clause_id AS clause_id ORDER BY r.clause_id",
+            id=asset_id,
+            run_id=run_id,
+        )
+        if run_id is None and rows:
+            latest = max(rows, key=lambda row: row["checked_at"])["run_id"]
+            rows = [row for row in rows if row["run_id"] == latest]
+        return [{k: v for k, v in row.items() if k != "checked_at"} for row in rows]
+
+    async def node_projects(self, ids: list[str]) -> dict[str, str]:
+        """The project each node belongs to — how agent tools refuse a node from
+        another project (an id a model guessed or carried over)."""
+        if not ids:
+            return {}
+        rows = await self._run(
+            f"UNWIND $ids AS nid {_ID_LOOKUP}RETURN nid AS id, n.project_id AS project_id",
+            ids=list(dict.fromkeys(ids)),
+        )
+        return {row["id"]: row["project_id"] for row in rows if row["project_id"]}
+
+    async def nodes_by_ids(self, ids: list[str]) -> list[dict]:
+        """NodeRefs for `ids` in the given order — unknown ids dropped — so agent
+        citations render as rows that jump."""
+        if not ids:
+            return []
+        rows = await self._run(
+            f"UNWIND $ids AS nid {_ID_LOOKUP}RETURN nid AS id, {_node('n')} AS node",
+            ids=list(dict.fromkeys(ids)),
+        )
+        by_id = {row["id"]: node_ref(row["node"]) for row in rows}
+        return [by_id[i] for i in dict.fromkeys(ids) if i in by_id]
+
+    async def definition_context(self, definition_id: str) -> dict | None:
+        """A schedule row, keynote, note or spec with every link in and out."""
+        rows = await self._run(
+            "MATCH (n:Definition {id: $id}) "
+            "RETURN n {.id, .kind, .key, .title, .text, .fields, .applies_to, .citations, "
+            ".sheet_id, .document_id} AS definition, "
+            f"{_link_rows('n')} AS links",
+            id=definition_id,
+            kinds=_LINK_KINDS,
+        )
+        if not rows:
+            return None
+        definition = rows[0]["definition"]
+        fields = definition.get("fields")
+        definition["fields"] = json.loads(fields) if isinstance(fields, str) else (fields or {})
+        return {"definition": definition, "links": _links(rows[0]["links"])}
+
+    # ----------------------------------------------------------- agent runs
+
+    async def save_agent_run(self, run: AgentRun) -> None:
+        """Store an agent's trajectory under its project (steps and output as JSON)."""
+        await self._run(
+            "MATCH (p:Project {id: $pid}) "
+            "MERGE (p)-[:HAS_AGENT_RUN]->(r:AgentRun {id: $id}) "
+            "SET r.project_id = $pid, r.agent = $agent, r.subject = $subject, "
+            "r.model = $model, r.status = $status, r.steps = $steps, r.output = $output, "
+            "r.requests = $requests, r.input_tokens = $input_tokens, "
+            "r.output_tokens = $output_tokens, r.started_at = $started_at, "
+            "r.finished_at = $finished_at",
+            pid=run.project_id,
+            id=run.id,
+            agent=run.agent,
+            subject=run.subject,
+            model=run.model,
+            status=run.status,
+            steps=json.dumps([step.model_dump(mode="json") for step in run.steps]),
+            output=json.dumps(run.output),
+            requests=run.requests,
+            input_tokens=run.input_tokens,
+            output_tokens=run.output_tokens,
+            started_at=run.started_at,
+            finished_at=run.finished_at,
+        )
+
+    async def get_agent_run(self, run_id: str) -> dict | None:
+        rows = await self._run("MATCH (r:AgentRun {id: $id}) RETURN r { .* } AS run", id=run_id)
+        return _agent_run(rows[0]["run"]) if rows else None
+
+    async def link_explanation(
+        self, asset_id: str, agent_run_id: str, verification_run: str | None
+    ) -> None:
+        """Cache an explanation run against the verification run it explained."""
+        await self._run(
+            "MATCH (a:PhysicalAsset {id: $aid}), (r:AgentRun {id: $rid}) "
+            "MERGE (a)-[:EXPLAINED_BY {verification_run: $vr}]->(r)",
+            aid=asset_id,
+            rid=agent_run_id,
+            vr=verification_run or "",
+        )
+
+    async def cached_explanation(self, asset_id: str, verification_run: str | None) -> dict | None:
+        """The latest explanation run cached for this asset and verification run."""
+        rows = await self._run(
+            "MATCH (:PhysicalAsset {id: $aid})-[:EXPLAINED_BY {verification_run: $vr}]->(r:AgentRun) "
+            "RETURN r { .* } AS run ORDER BY r.finished_at DESC LIMIT 1",
+            aid=asset_id,
+            vr=verification_run or "",
+        )
+        return _agent_run(rows[0]["run"]) if rows else None
 
     async def clauses_by_ids(self, ids: list[str]) -> list[dict]:
         if not ids:
