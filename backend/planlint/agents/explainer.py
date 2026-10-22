@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections.abc import Collection
 from dataclasses import dataclass, field
 
-from pydantic_ai import Agent, ModelRetry, RunContext, capture_run_messages
+from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.usage import UsageLimits
 
 from planlint.agents.grounding import (
@@ -27,8 +27,9 @@ from planlint.agents.grounding import (
     unseen,
     verdict_claims,
 )
+from planlint.agents.runner import AgentFailed, run_agent
 from planlint.agents.toolkit import SET_TOOLS, Recorder, SetTools
-from planlint.agents.trajectory import build_run, now, offline_run
+from planlint.agents.trajectory import now, offline_run
 from planlint.models import AgentRun, Cited, Explanation, VerdictType
 
 EXPLAIN_LIMITS = UsageLimits(request_limit=8, tool_calls_limit=16)
@@ -63,14 +64,6 @@ _SOURCE_WORDS = {
 _PARAMETER_WORDS = {"area_m2": "floor area"}
 
 
-class AgentFailed(Exception):
-    """An agent run that ended without an answer; `run` keeps its trajectory."""
-
-    def __init__(self, run: AgentRun, error: BaseException):
-        super().__init__(str(error))
-        self.run = run
-
-
 @dataclass
 class ExplainDeps(SetTools):
     """The toolkit plus what the validator checks against: the asset being
@@ -78,12 +71,6 @@ class ExplainDeps(SetTools):
 
     asset_id: str = ""
     allowed: set[VerdictType] = field(default_factory=set)
-
-
-def model_label(model) -> str:
-    if isinstance(model, str):
-        return model
-    return getattr(model, "model_name", None) or type(model).__name__
 
 
 def _words(kinds: Collection[VerdictType]) -> str:
@@ -143,28 +130,13 @@ def build_explainer(model) -> Agent[ExplainDeps, Explanation]:
 async def explain_asset(asset_id: str, *, repo, project_id: str, embedder, model) -> tuple[Explanation, AgentRun]:
     """Run the explainer on one asset. Raises AgentFailed (with the failed run's
     trajectory) when the agent can't produce a grounded explanation."""
-    started = now()
     verdicts = await repo.asset_verdicts(asset_id)
     deps = ExplainDeps(repo=repo, project_id=project_id, embedder=embedder,
                        asset_id=asset_id, allowed=allowed_claims(verdicts))
-    agent = build_explainer(model)
-    with capture_run_messages() as messages:
-        try:
-            result = await agent.run(f"Explain element {asset_id}.", deps=deps, usage_limits=EXPLAIN_LIMITS)
-        except Exception as error:
-            failed = build_run(
-                project_id=project_id, agent="explainer", subject=asset_id, model_name=model_label(model),
-                recorder=deps.recorder, messages=messages, output={"error": str(error)[:300]},
-                started_at=started, status="failed",
-            )
-            raise AgentFailed(failed, error) from error
-    usage = result.usage() if callable(result.usage) else result.usage
-    run = build_run(
-        project_id=project_id, agent="explainer", subject=asset_id, model_name=model_label(model),
-        recorder=deps.recorder, messages=result.all_messages(),
-        output=result.output.model_dump(mode="json"), usage=usage, started_at=started,
+    return await run_agent(
+        build_explainer(model), f"Explain element {asset_id}.", deps,
+        name="explainer", subject=asset_id, model=model, limits=EXPLAIN_LIMITS,
     )
-    return result.output, run
 
 
 # ------------------------------------------------------------ offline composer

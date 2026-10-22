@@ -476,3 +476,20 @@ async def test_explain_degrades_to_offline_when_the_agent_fails(tmp_path, monkey
             body = response.json()
             assert body["offline"] is True and "provider unavailable" in body["degraded"]
             assert any(run["status"] == "failed" for run in app.state.repo.agent_runs.values())
+
+
+async def test_ask_validates_question_and_project(client):
+    http, app = client
+    await _seed_agents(app)
+    assert (await http.post("/projects/proj-1/ask", json={"question": "  "})).status_code == 422
+    assert (await http.post("/projects/proj-1/ask", json={"question": "x" * 501})).status_code == 422
+    assert (await http.post("/projects/proj-nope/ask", json={"question": "doors?"})).status_code == 404
+
+
+async def test_ask_offline(client):
+    http, app = client
+    await _seed_agents(app)
+    body = (await http.post("/projects/proj-1/ask", json={"question": "panic hardware?"})).json()
+    assert body["offline"] is True and body["found"] is True
+    assert "ann-note" in [c["id"] for c in body["cites"]]
+    assert app.state.repo.agent_runs[body["agent_run_id"]]["agent"] == "ask"

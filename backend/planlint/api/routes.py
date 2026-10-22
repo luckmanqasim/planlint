@@ -14,7 +14,9 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
-from planlint.agents.explainer import AgentFailed, explain_asset, explain_offline
+from planlint.agents.ask import MAX_QUESTION, ask_offline, ask_set
+from planlint.agents.explainer import explain_asset, explain_offline
+from planlint.agents.runner import AgentFailed
 from planlint.config import settings
 from planlint.ingest.vector_geometry import parse_scale
 from planlint.link.evidence import disagreements
@@ -313,6 +315,49 @@ async def explain(asset_id: str, request: Request, refresh: bool = False):
     await repo.save_agent_run(run)
     await repo.link_explanation(asset_id, run.id, verification_run)
     return await _explanation_payload(repo, run.model_dump(mode="json"), cached=False, degraded=degraded)
+
+
+class AskBody(BaseModel):
+    """A question about the drawing set."""
+
+    question: str
+
+
+@router.post("/projects/{project_id}/ask")
+async def ask(project_id: str, body: AskBody, request: Request):
+    """Answer a question about the set with citations — by the ask agent, or offline
+    with the closest search matches. Every ask is stored as an agent run."""
+    _validate_project_id(project_id)
+    question = body.question.strip()
+    if not question or len(question) > MAX_QUESTION:
+        raise HTTPException(422, f"question must be 1–{MAX_QUESTION} characters")
+    repo = _repo(request)
+    if await repo.get_project(project_id) is None:
+        raise HTTPException(404, "unknown project")
+    embedder = request.app.state.embedder
+    model = _agent_model(request)
+    degraded = None
+    run = None
+    if model is not None:
+        try:
+            answer, run = await ask_set(question, repo=repo, project_id=project_id, embedder=embedder,
+                                        model=model)
+        except AgentFailed as failure:
+            await repo.save_agent_run(failure.run)
+            degraded = f"The ask agent failed ({failure}); these are search matches instead."
+    if run is None:
+        answer, run = await ask_offline(question, repo=repo, project_id=project_id, embedder=embedder)
+    await repo.save_agent_run(run)
+    return {
+        "answer": answer.answer,
+        "found": answer.found,
+        "cites": await repo.nodes_by_ids(answer.cites),
+        "agent_run_id": run.id,
+        "model": run.model,
+        "lookups": sum(1 for step in run.steps if step.kind == "tool"),
+        "offline": run.status == "offline",
+        "degraded": degraded,
+    }
 
 
 @router.get("/agent-runs/{run_id}")
