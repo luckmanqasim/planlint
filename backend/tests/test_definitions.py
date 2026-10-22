@@ -195,3 +195,15 @@ def test_definition_index_prefers_same_sheet():
     assert index.get("door", "D9") is None
     assert index.keys("keynote") == frozenset({"3"})
     assert index.of_kind("door", "window") == [door]
+
+
+def test_learned_heading_defines_its_keynotes():
+    runs = [
+        run("SHEET KEYNOTES", 40, 100, size=10, block=1),
+        run("3", 40, 116, block=2),
+        run("PROVIDE BLOCKING FOR GRAB BARS", 56, 116, block=3),
+    ]
+    assert parse_note_definitions(runs, page_number=0, sheet_id="s", page_width=612) == []
+    (keynote,) = parse_note_definitions(runs, page_number=0, sheet_id="s", page_width=612,
+                                        extra_headings=frozenset({"SHEET KEYNOTES"}))
+    assert (keynote.kind, keynote.key, keynote.text) == ("keynote", "3", "PROVIDE BLOCKING FOR GRAB BARS")

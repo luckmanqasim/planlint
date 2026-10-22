@@ -187,3 +187,30 @@ def test_tag_lookalikes_stay_unlinked_roles():
 def test_every_annotation_carries_sheet_and_page():
     anns = build_annotations([run("NOTE TEXT HERE", 40, 40)], ctx(), sheet_id="sheet-9", page_number=4)
     assert (anns[0].sheet_id, anns[0].page_number) == ("sheet-9", 4)
+
+
+def test_learned_tag_pattern_extends_the_builtins():
+    from planlint.agents.conventions import Conventions
+
+    runs = [run("101A", 400, 400, block=1), run("D4", 450, 400, block=2), run("B12", 150, 150, block=3)]
+    plain = roles(classify(runs, spaces=(ROOM,)))
+    assert plain["101A"] is not R.OPENING_TAG and plain["D4"] is R.OPENING_TAG
+    assert plain["B12"] is not R.ROOM_NUMBER
+
+    learned = Conventions(opening_tag_source=r"^\d{3}[A-Z]$", room_number_source=r"^B\d{2}$")
+    anns = classify(runs, spaces=(ROOM,), conventions=learned)
+    got = {a.text: (a.role, a.key) for a in anns}
+    assert got["101A"] == (R.OPENING_TAG, "101A")
+    assert got["D4"] == (R.OPENING_TAG, "D4")  # the built-ins read exactly as before
+    assert got["B12"] == (R.ROOM_NUMBER, "B12")  # inside the room
+
+
+def test_learned_heading_opens_a_note_section():
+    from planlint.agents.conventions import Conventions
+
+    runs = [run("SHEET KEYNOTES", 40, 100, size=10, block=1), run("1 PROVIDE BLOCKING", 40, 116, block=2)]
+    assert roles(classify(runs))["SHEET KEYNOTES"] is not R.NOTE
+    learned = Conventions(note_headings=frozenset({"SHEET KEYNOTES"}))
+    assert roles(classify(runs, conventions=learned)) == {
+        "SHEET KEYNOTES": R.NOTE, "1 PROVIDE BLOCKING": R.NOTE,
+    }

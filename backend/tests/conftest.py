@@ -73,6 +73,10 @@ class FakeRepository:
     async def mark_ingested(self, document_id: str, pdf_type: str | None = None) -> None:
         self.documents[document_id]["ingested"] = True
 
+    async def set_document_conventions(self, document_id, conventions, agent_run_id) -> None:
+        self.documents[document_id]["conventions"] = json.dumps(conventions)
+        self.documents[document_id]["conventions_run"] = agent_run_id
+
     # -- sheets / assets
     async def create_sheet(self, sheet_id, document_id, page_number, width, height,
                            scale_text, scale_in_per_point, sheet_number=None, title=None) -> None:

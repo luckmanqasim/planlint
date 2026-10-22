@@ -22,6 +22,8 @@ from typing import Awaitable, Callable
 
 import pymupdf
 
+from planlint.agents.conventions import Conventions, convention_sample, learn_conventions
+from planlint.agents.runner import AgentFailed
 from planlint.config import settings
 from planlint.ingest import dimensions
 from planlint.ingest import raster_geometry
@@ -337,6 +339,60 @@ def _text_layer(
     return build_annotations(runs, ctx, sheet_id=sheet_id, page_number=page_number), grid
 
 
+async def _learn_conventions(
+    document: dict,
+    repo,
+    model,
+    emit: EmitFn,
+    doc,
+    runs_by_page: Sequence[Sequence[TextRun]],
+    sheet_types: Sequence[SheetType],
+    sheet_ids: Sequence[str],
+    definitions: list[Definition],
+    schedule_marks: Sequence[str],
+) -> tuple[Conventions | None, list[Definition]]:
+    """Learn how this set drafts its tags (real mode) and, when it prints its notes
+    under its own headings, re-read the notes with them. The learner's run is kept
+    either way; a failure leaves the built-in patterns to it."""
+    index = DefinitionIndex(definitions)
+    marks = sorted(set(schedule_marks) | index.keys("door") | index.keys("window"))
+    room_keys = sorted(index.keys("room"))
+    sample = convention_sample(runs_by_page, sheet_types, marks=marks, room_keys=room_keys)
+    try:
+        conventions, run = await learn_conventions(
+            sample, model, project_id=document.get("project_id", ""), document_id=document["id"],
+            marks=marks, room_keys=room_keys,
+        )
+    except AgentFailed as failure:
+        await repo.save_agent_run(failure.run)
+        await emit(RunEvent(stage="ingest:spatial", message=f"Convention learning skipped ({failure})",
+                            level="warning"))
+        return None, definitions
+    await repo.save_agent_run(run)
+    if conventions.empty:
+        return None, definitions
+    await repo.set_document_conventions(document["id"], conventions.to_json(), run.id)
+    learned = [
+        f"{label} {source}"
+        for label, source in (("door/window tags", conventions.opening_tag_source),
+                              ("room numbers", conventions.room_number_source))
+        if source
+    ] + [f"note heading “{h}”" for h in sorted(conventions.note_headings)]
+    await emit(RunEvent(stage="ingest:spatial",
+                        message=f"Learned this set's drafting conventions: {'; '.join(learned)}"))
+    if conventions.note_headings:
+        definitions = [d for d in definitions if d.kind not in ("keynote", "general_note")]
+        for i, runs in enumerate(runs_by_page):
+            try:
+                definitions += await asyncio.to_thread(
+                    parse_note_definitions, runs, page_number=i, sheet_id=sheet_ids[i],
+                    page_width=doc[i].rect.width, extra_headings=conventions.note_headings,
+                )
+            except Exception:  # a page whose notes can't be read defines nothing
+                pass
+    return conventions, definitions
+
+
 async def ingest_floorplan(
     pdf_path: Path,
     document: dict,
@@ -476,6 +532,12 @@ async def ingest_floorplan(
                 )
             except Exception:  # a page whose tables/notes can't be read defines nothing
                 pass
+        conventions: Conventions | None = None
+        if link_model is not None and settings.planlint_agents and not settings.planlint_offline_sample:
+            conventions, definitions = await _learn_conventions(
+                document, repo, link_model, emit, doc, runs_by_page, sheet_types, sheet_ids,
+                definitions, list(schedule_index),
+            )
         definition_index = DefinitionIndex(definitions)
         for spec in spec_index.values():
             if spec.page_number is not None and 0 <= spec.page_number < total:
@@ -525,6 +587,7 @@ async def ingest_floorplan(
                 spec_codes=frozenset(spec_index),
                 keynote_keys=definition_index.keys("keynote"),
                 spaces=tuple(a.bbox for a in assets if a.type in _SPACE_TYPES),
+                conventions=conventions,
             )
 
         async def text_layer(page_index: int, page, assets, primitives, runs=None):

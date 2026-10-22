@@ -129,3 +129,61 @@ async def test_ai_links_never_become_evidence(tmp_path, fake_repo, monkeypatch):
     door = next(a for a in fake_repo.assets.values() if a["type"] == "door")
     assert [(lk["target_id"], lk["rationale"]) for lk in ai] == [(door["id"], "glazing note beside D1")]
     assert {e["source"] for e in door["evidence"]} == {"label", "wall-gap"}
+
+
+def _keynoted_plan(tmp_path: Path) -> Path:
+    """One plan sheet whose keynotes sit under an office heading the built-ins don't read."""
+    doc = pymupdf.open()
+    plan = doc.new_page(width=612, height=792)
+    plan.insert_text((200, 60), "FIRST FLOOR PLAN", fontsize=16)
+    plan.insert_text((60, 760), 'SCALE: 1/4" = 1\'-0"', fontsize=9)
+    plan.insert_text((520, 750), "A1.1", fontsize=14)
+    plan.insert_text((420, 100), "SHEET KEYNOTES", fontsize=10)
+    plan.insert_text((420, 116), "1  PROVIDE BLOCKING FOR GRAB BARS", fontsize=7)
+    plan.insert_text((420, 128), "2  SEALANT AT ALL PENETRATIONS", fontsize=7)
+    path = tmp_path / "keynoted.pdf"
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+async def test_spatial_learns_conventions_in_real_mode(tmp_path, fake_repo, monkeypatch):
+    import json
+
+    monkeypatch.setattr(spatial.settings, "planlint_offline_sample", False)
+    monkeypatch.setattr(spatial.settings, "planlint_ai_linking", False)
+    monkeypatch.setattr(spatial.settings, "planlint_agents", True)
+    path = _keynoted_plan(tmp_path)
+
+    async def no_entities(png, model):
+        return VlmPage(entities=[])
+
+    def learner(messages, info):
+        assert "Short text printed on the plans" in str(messages[0].parts[-1].content)
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"note_headings": ["SHEET KEYNOTES"]})])
+
+    monkeypatch.setattr(spatial, "detect_page", no_entities)
+    await spatial.ingest_floorplan(path, _document(fake_repo, path), fake_repo, model="vision",
+                                   link_model=FunctionModel(learner))
+
+    stored = json.loads(fake_repo.documents["doc-1"]["conventions"])
+    assert stored["note_headings"] == ["SHEET KEYNOTES"]
+    run = fake_repo.agent_runs[fake_repo.documents["doc-1"]["conventions_run"]]
+    assert (run["agent"], run["subject"]) == ("conventions", "doc-1")
+    keynotes = sorted(d["key"] for d in fake_repo.definitions.values() if d["kind"] == "keynote")
+    assert keynotes == ["1", "2"]
+    heading = next(a for a in fake_repo.annotations.values() if a["text"] == "SHEET KEYNOTES")
+    assert heading["role"] == "note"
+
+
+async def test_offline_ingest_never_learns_conventions(tmp_path, fake_repo, monkeypatch):
+    monkeypatch.setattr(spatial.settings, "planlint_offline_sample", True)
+    path = _keynoted_plan(tmp_path)
+
+    def never(messages, info):
+        raise AssertionError("offline mode makes no model call")
+
+    await spatial.ingest_floorplan(path, _document(fake_repo, path), fake_repo, model=None,
+                                   link_model=FunctionModel(never))
+    assert "conventions" not in fake_repo.documents["doc-1"]
+    assert not any(r["agent"] == "conventions" for r in fake_repo.agent_runs.values())

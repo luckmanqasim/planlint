@@ -350,6 +350,18 @@ class GraphRepository:
             scale_text=scale_text,
         )
 
+    async def set_document_conventions(
+        self, document_id: str, conventions: dict, agent_run_id: str
+    ) -> None:
+        """Store the drafting conventions learned for a floor plan, and the run that
+        learned them."""
+        await self._run(
+            "MATCH (d:Document {id: $id}) SET d.conventions = $conventions, d.conventions_run = $rid",
+            id=document_id,
+            conventions=json.dumps(conventions),
+            rid=agent_run_id,
+        )
+
     async def mark_ingested(self, document_id: str, pdf_type: str | None = None) -> None:
         await self._run(
             "MATCH (d:Document {id: $id}) SET d.ingested = true, "

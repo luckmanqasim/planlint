@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import bisect
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 
 from planlint.ingest.schedule import _group_lines, _normalize_mark as normalize_mark
@@ -269,12 +269,18 @@ def note_scope(text: str) -> list[AssetType]:
 
 
 def parse_note_definitions(
-    runs: Sequence[TextRun], *, page_number: int, sheet_id: str, page_width: float
+    runs: Sequence[TextRun],
+    *,
+    page_number: int,
+    sheet_id: str,
+    page_width: float,
+    extra_headings: Collection[str] = (),
 ) -> list[Definition]:
-    """Numbered general/sheet notes and keynotes on one page. An unnumbered line
-    can't be keyed by a tag, and legend/revision blocks define no tag targets."""
+    """Numbered general/sheet notes and keynotes on one page — under the standard
+    headings and a set's learned ones (`extra_headings`). An unnumbered line can't
+    be keyed by a tag, and legend/revision blocks define no tag targets."""
     out: list[Definition] = []
-    for section in find_sections(runs, page_width):
+    for section in find_sections(runs, page_width, extra_headings=extra_headings):
         if section.role is not AnnotationRole.NOTE:
             continue
         keynotes = "KEY" in norm_text(runs[section.heading].text)

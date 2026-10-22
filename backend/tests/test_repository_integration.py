@@ -429,6 +429,12 @@ async def test_agent_runs_and_explanations_round_trip(repo, project_id):
     ai = next(lk for lk in context["links"] if lk["method"] == "ai")
     assert ai["agent_run_id"] == run.id
 
+    import json
+    learned = {"opening_tag": "^\d{3}[A-Z]$", "room_number": None, "note_headings": ["SHEET KEYNOTES"]}
+    await repo.set_document_conventions(seeded["doc_plan"], learned, run.id)
+    document = await repo.get_document(seeded["doc_plan"])
+    assert json.loads(document["conventions"]) == learned and document["conventions_run"] == run.id
+
     await repo.delete_project(project_id)
     assert await repo.get_agent_run(run.id) is None
 

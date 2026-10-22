@@ -8,6 +8,10 @@ level); then context (a drawing title, a line under a NOTES heading); prose and
 position last. A schedule sheet short-circuits after the shape roles: its cells are
 the definitions themselves, not tags on a drawing.
 
+A drawing set's learned conventions (`agents/conventions.py`) — its own tag and
+room-number formats, its note headings — slot in right after the built-in rule they
+extend; a set the built-ins read is classified exactly as before.
+
 Lines merge where the drawing means one thing: a callout bubble drafted as a number
 over a sheet number becomes one callout; a numbered note and its continuation lines
 become one note; prose lines in one drafted block become one note. Every annotation
@@ -20,6 +24,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from planlint.ingest.schedule import _normalize_mark as normalize_mark
 from planlint.ingest.sheet_type import SheetType
@@ -32,6 +37,9 @@ from planlint.ingest.vector_geometry import (
 from planlint.link.citations import parse_citations, parse_sheet_mentions
 from planlint.link.text_layer import TextRun
 from planlint.models import Annotation, AnnotationRole, BBox
+
+if TYPE_CHECKING:
+    from planlint.agents.conventions import Conventions
 
 R = AnnotationRole
 
@@ -66,6 +74,7 @@ _HEADINGS: tuple[tuple[re.Pattern, AnnotationRole], ...] = (
     (re.compile(r"^(?:REVISIONS?|REVISION (?:SCHEDULE|HISTORY)):?$"), R.REVISION),
 )
 _STACK_GAP_PT = 14.0  # a callout bubble's number sits this close above its sheet number
+_MAX_LEARNED_TAG = 12  # learned tag formats apply to short text only
 _OCR_CONFIDENCE = 0.8
 
 
@@ -87,6 +96,7 @@ class RoleContext:
     keynote_keys: frozenset[str] = frozenset()
     spaces: tuple[BBox, ...] = ()
     grid_runs: Mapping[int, str] = field(default_factory=dict)  # run index → grid key
+    conventions: Conventions | None = None  # this set's learned tag formats and headings
 
 
 @dataclass(frozen=True)
@@ -141,24 +151,30 @@ def _in_title_block(box: BBox, ctx: RoleContext) -> bool:
     return box[0] >= 0.6 * ctx.page_width and box[1] >= 0.6 * ctx.page_height
 
 
-def _heading_role(text: str) -> AnnotationRole | None:
+def _heading_role(text: str, extra: Collection[str] = ()) -> AnnotationRole | None:
     normalized = norm_text(text)
     for pattern, role in _HEADINGS:
         if pattern.match(normalized):
             return role
+    if normalized.rstrip(":").strip() in extra:  # a learned note heading
+        return R.NOTE
     return None
 
 
 def find_sections(
-    runs: Sequence[TextRun], page_width: float, exclude: Collection[int] = ()
+    runs: Sequence[TextRun],
+    page_width: float,
+    exclude: Collection[int] = (),
+    extra_headings: Collection[str] = (),
 ) -> list[Section]:
     """Note/legend/revision blocks: each heading claims the runs below it in its
     column, until the next heading in that column or a vertical gap of three line
-    heights. A run belongs to at most one section."""
+    heights. A run belongs to at most one section. `extra_headings` are a set's
+    learned note headings (normalized)."""
     headings = [
         (i, role)
         for i, r in enumerate(runs)
-        if i not in exclude and (role := _heading_role(r.text)) is not None
+        if i not in exclude and (role := _heading_role(r.text, extra_headings)) is not None
     ]
     heading_ids = {i for i, _ in headings}
     taken: set[int] = set(heading_ids) | set(exclude)
@@ -311,10 +327,17 @@ def _classify(
     mark = normalize_mark(text) if short else None
     if mark and (mark in ctx.opening_marks or _OPENING_TAG.match(compact)):
         return R.OPENING_TAG, mark, None, None
+    learned = ctx.conventions
+    if (learned is not None and learned.opening_tag is not None
+            and len(compact) <= _MAX_LEARNED_TAG and learned.opening_tag.fullmatch(compact)):
+        return R.OPENING_TAG, normalize_mark(compact) or compact, None, None
     code = normalize_code(text) if short else None
     if code and code in ctx.spec_codes:
         return R.SPEC_TAG, code, None, None
     if _ROOM_NUMBER.match(compact) and _inside_any(run.bbox, ctx.spaces):
+        return R.ROOM_NUMBER, compact, None, None
+    if (learned is not None and learned.room_number is not None and len(compact) <= _MAX_LEARNED_TAG
+            and learned.room_number.fullmatch(compact) and _inside_any(run.bbox, ctx.spaces)):
         return R.ROOM_NUMBER, compact, None, None
     if _KEYNOTE.match(compact) and compact in ctx.keynote_keys:
         return R.KEYNOTE_TAG, compact, None, None
@@ -391,7 +414,8 @@ def build_annotations(
         box = _union([runs[n].bbox, runs[s].bbox])
         placed.append((min(n, s), make(key, box, R.CALLOUT, runs[s], key=key), -1))
 
-    for section in find_sections(runs, ctx.page_width, exclude=consumed):
+    headings = ctx.conventions.note_headings if ctx.conventions is not None else ()
+    for section in find_sections(runs, ctx.page_width, exclude=consumed, extra_headings=headings):
         heading = runs[section.heading]
         consumed.add(section.heading)
         placed.append((section.heading, make(heading.text.strip(), heading.bbox, section.role, heading), -1))
