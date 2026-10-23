@@ -9,7 +9,7 @@ from planlint.graph.repository import MAX_SEARCH_TERMS, _lucene
 
 
 def test_words_are_escaped_prefix_matched_and_the_phrase_boosted():
-    assert _lucene("glazing 3/A8.1") == '"glazing 3\/A8.1"^3 glazing* 3\/A8.1'
+    assert _lucene("glazing 3/A8.1") == r'"glazing 3\/A8.1"^3 glazing* 3\/A8.1'
 
 
 def test_a_long_query_keeps_a_bounded_number_of_distinct_words():
