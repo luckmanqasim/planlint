@@ -133,8 +133,9 @@ re-verifying an unchanged codebook re-runs zero extractions.
   it got its verdicts and what to check on the drawing, every sentence with links to
   the schedule row, dimension or clause it rests on.
 - **Ask the set** — type a question into Ctrl/Cmd+K ("which doors need panic
-  hardware?") and get an answer with citations; compliance questions are answered by
-  reporting the checker, never by the model's own judgment.
+  hardware?") and get an answer whose every sentence links to what it rests on;
+  compliance questions are answered by reporting the checker, never by the model's own
+  judgment, and a sentence may state only the verdict its own element reached.
 - **Learned drafting conventions** — once per drawing set, an agent proposes how the
   office drafts its tags (door tags numbered by room, lettered room numbers, its own
   note headings); a deterministic gate keeps only patterns the set's own text bears
@@ -144,7 +145,8 @@ re-verifying an unchanged codebook re-runs zero extractions.
   what the validators made it correct) you can open. An agent may not cite what it
   didn't open, state a number it didn't read, or claim a verdict the checker didn't
   reach. Without an API key, explain and ask still work from deterministic composers,
-  labelled as written without AI.
+  labelled as written without AI; a provider that fails (a rejected key, rate
+  limiting, an outage) is paused and retried after a cool-down, not on every click.
 
 **Full module-by-module tour — grounding rules, provenance tiers, the graph schema →
 [`ARCHITECTURE.md`](ARCHITECTURE.md).**

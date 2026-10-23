@@ -215,11 +215,12 @@ retry, never a corrupt graph.
 - **`AgentRun`** — an agent's trajectory: `agent` (explainer / ask / linker /
   conventions), `subject`, `model` (or `offline`), `status` (ok / failed / offline),
   `steps` (`AgentStep`: a tool call with what it found and the node ids it returned,
-  a correction a validator forced, the answer), `output`, request and token counts.
-  AI links carry the `agent_run_id` that proposed them.
-- **`Explanation`** (`summary`, `points`, `checks`) and **`Answer`** (`answer`,
-  `cites`, `found`) — agent output; every `Cited` sentence carries at least one
-  citation.
+  a correction a validator forced, the answer), `output`, request and token counts,
+  and — for an offline run standing in for an agent run that failed — its
+  `fallback_reason`. AI links carry the `agent_run_id` that proposed them.
+- **`Explanation`** (`summary`, `points`, `checks`; every `Cited` point carries at
+  least one citation) and **`Answer`** (`sentences`, each an `AnswerSentence` with its
+  own `cites`, and `found`) — agent output.
 - **`RunSummary`** — `run_id`, `counts` (per verdict), `errors`.
 
 Canonical units: lengths compare in **inches**, areas in **square metres**
@@ -260,7 +261,7 @@ data dir.
 | `GET /annotations/{id}` | one annotation with its resolved links |
 | `GET /projects/{id}/search?q=&limit=` | hybrid keyword + semantic search over assets, text, definitions, sheets and clauses (`q` ≤ 500 characters; the full-text side reads its first 32 distinct words) |
 | `POST /assets/{id}/explain?refresh=` | why an asset got its verdicts, every point cited (node refs); cached per verification run |
-| `POST /projects/{id}/ask` | a question about the set (≤ 500 chars), answered with citations |
+| `POST /projects/{id}/ask` | a question about the set (≤ 500 chars), answered sentence by sentence, each with its citations (node refs) |
 | `GET /agent-runs/{id}` | one agent run's trajectory: steps, model, usage |
 
 ### `api/runs.py` — `RunManager`
@@ -724,7 +725,10 @@ output with the reasons (`ModelRetry`):
 - **claim no verdict the checker didn't reach** (`verdict_claims`, negation-aware:
   "does not comply" is a violation claim). The allowed set is the stored verdicts plus
   any the checker discussed in its own reasons (`allowed_claims`) — a cross-source
-  review names both sides' outcomes, and an explanation may echo them;
+  review names both sides' outcomes, and an explanation may echo them. It is held
+  per element: an answer's sentence may state only what the checker reached for every
+  element that sentence cites or names, so one opened element's verdict is never
+  pinned on another;
 - **state no magnitude nothing you opened contains** (`ungrounded_numbers`), in any
   notation: feet-inches, inches, mm, m, m², ft², ratios and percentages are converted
   before comparison (2'-6" is 30 in; 815 mm is 32 in); bare numbers — clause ids,
@@ -736,14 +740,23 @@ output with the reasons (`ModelRetry`):
 messages even when it fails; `build_run` turns the recorder's calls (in the order
 the model asked) and the run's retry prompts into an `AgentRun`. A failure raises
 `AgentFailed` carrying the partial trajectory, so callers store it and answer
-another way. `offline_run` records a deterministic composer's reads the same way.
+another way; its reason is read from the provider's HTTP status (never its text) and
+its `kind` says whether the provider failed or the run itself went wrong (output
+that kept failing its checks, a limit, an unexpected error). A provider failure
+pauses that model (`ModelBreaker`): 30 s, doubling with each consecutive failure up
+to 15 min; the first call after a pause is a probe and a completed run lifts it.
+While paused, `run_agent` raises `AgentPaused` without calling the model and no run
+is stored. `offline_run` records a deterministic composer's reads the same way.
 
 ### Explainer (`agents/explainer.py`)
 
 Opens the asset first (enforced), then whatever helps; writes a summary, up to six
 cited points and up to three checks for the drawing. Cached per (asset, latest
-verification run) as an `EXPLAINED_BY` edge to the run; an offline explanation is
-rewritten once a model is available. `explain_offline` composes the same shape with
+verification run) as an `EXPLAINED_BY` edge to the run. An offline explanation
+written for want of a model (offline mode, agents off, the model paused) is rewritten
+once the model can be tried; one written because the explainer's own run failed
+keeps that reason (`fallback_reason`) and stands until explained again, so a failing
+model is not re-run on every request. `explain_offline` composes the same shape with
 no model — the checker's reasons, the readings behind each measurement, a check for
 every disagreement ("Confirm D4's clear width: the schedule says 36 in, the label
 beside it says 30 in") — and holds itself to the same grounding rules.
@@ -751,9 +764,12 @@ beside it says 30 in") — and holds itself to the same grounding rules.
 ### Ask (`agents/ask.py`)
 
 A single-turn question: the agent searches, opens what the hits point to, and answers
-in a few sentences with citations. A compliance claim must be backed by a verdict on
-an element the agent opened, so "does D2 comply?" is answered by reporting the
-checker. `found=false` ("the drawings don't say") is accepted as honest. Offline, the
+in one to four sentences, each citing what it rests on. A compliance claim must be
+backed by a verdict on an element the agent opened — the element that sentence cites
+or names (a name several opened elements share holds if one of them reached it) — so
+"does D2 comply?" is answered by reporting the checker, a verdict about no opened
+element is bounced, and two elements' different verdicts take two sentences.
+`found=false` ("the drawings don't say") is accepted as honest. Offline, the
 answer is the closest search matches — said as matches — after the question's
 punctuation and question words are dropped. Every ask is stored as a run.
 
@@ -770,9 +786,11 @@ from the drawing; at least three matches but no more than 40% of the text; nothi
 that reads as a dimension, scale, slope, sheet number or grid key; a tag pattern
 fitting at least one schedule key; a heading that is a whole line and names notes.
 The gate's reasons go back to the model while it has retries; the final answer is
-filtered, not bounced. Accepted conventions are stored on the `Document` with their
-run, slot into `link/roles.py` right after the built-in rule they extend (so a set
-the built-ins read is classified as before), and learned headings re-read the notes.
+filtered, not bounced. Every floor-plan ingestion records on the `Document` the
+conventions it used, with the learner's run (cleared when nothing was learned, the
+learner failed or was off). Accepted conventions slot into `link/roles.py` right
+after the built-in rule they extend (so a set the built-ins read is classified as
+before), and learned headings re-read the notes.
 
 ### Limits and settings
 
@@ -874,7 +892,8 @@ reconciled on failure; effect cleanup mandatory.
   elsewhere scrolls into view, and a failed load offers "Try again" (`lib/textTab.ts`).
 - `CommandPalette.tsx` — Ctrl/Cmd+K search over the whole set (debounced, abortable,
   grouped, keyboard-driven); Enter jumps. Input that reads as a question (or Tab)
-  switches to Ask: the ask agent's answer above the results, its citations first.
+  switches to Ask: the ask agent's answer above the results, each sentence with chips
+  for what it cites (`CiteChips.tsx`), and its citations first in the list.
 - `ExplanationCard.tsx` — "Explain these verdicts" for the selected asset: summary,
   cited reasons and checks (chips jump), a credit line (model and lookups, or written
   without AI) and the steps on demand. Runs only when asked.
