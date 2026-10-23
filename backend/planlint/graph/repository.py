@@ -474,13 +474,19 @@ class GraphRepository:
         return out
 
     async def save_details(
-        self, document_id: str, details: list[Detail], links: list[DetailLink]
+        self,
+        document_id: str,
+        details: list[Detail],
+        links: list[DetailLink],
+        see_also: Sequence[tuple[Detail, Detail]] = (),
     ) -> None:
         """Create the document's `Detail` nodes — one per (sheet, number), with the
         content harvested from their region — then each asset's `DETAILED_BY` hop
-        (carrying its chain depth) and the `SEE_ALSO` chain between details. MERGEd
-        on (document, sheet_number, number) so re-runs are idempotent; the lookups
-        go through this document's sheets, so a stale node can never be matched."""
+        (its depth, how it was made and the reference it came from) and the `SEE_ALSO`
+        edges from a view to the views it calls out (`see_also`, and the resolver's
+        parent links). MERGEd on (document, sheet_number, number) so re-runs are
+        idempotent; the lookups go through this document's sheets, so a stale node can
+        never be matched."""
         await self._run(
             "MATCH (d:Document {id: $document_id}) "
             "UNWIND $details AS dt "
@@ -513,7 +519,8 @@ class GraphRepository:
             "MATCH (a:PhysicalAsset {id: lk.asset_id}) "
             "MATCH (:Document {id: $document_id})-[:HAS_SHEET]->(:Sheet)-[:HAS_DETAIL]->"
             "(n:Detail {sheet_number: lk.sheet_number, number: lk.number}) "
-            "MERGE (a)-[r:DETAILED_BY]->(n) SET r.kind = lk.kind, r.depth = lk.depth",
+            "MERGE (a)-[r:DETAILED_BY]->(n) SET r.kind = lk.kind, r.depth = lk.depth, "
+            "r.method = lk.method, r.rationale = lk.rationale, r.via = lk.via",
             document_id=document_id,
             links=[lk.model_dump() for lk in links],
         )
@@ -533,6 +540,12 @@ class GraphRepository:
                 }
                 for dt in details
                 if dt.parent_sheet and dt.parent_number
+            ] + [
+                {
+                    "psheet": parent.sheet_number, "pnum": parent.number,
+                    "csheet": child.sheet_number, "cnum": child.number,
+                }
+                for parent, child in see_also
             ],
         )
 
@@ -762,6 +775,7 @@ class GraphRepository:
             "s.document_id AS document_id, "
             f"{_link_rows('a')} AS links, "
             "[(a)-[r:DETAILED_BY]->(dt:Detail) | {kind: r.kind, depth: coalesce(r.depth, 0), "
+            "method: r.method, rationale: coalesce(r.rationale, ''), via: r.via, "
             f"node: {_node('dt')}}}] AS details, "
             "[(a)-[r:REFERENCES]->(t:Sheet) | {kind: r.kind, detail_num: r.detail_num, "
             f"confidence: r.confidence, node: {_node('t')}}}] AS references, "
@@ -1098,7 +1112,8 @@ class GraphRepository:
             "[(a)-[r:DETAILED_BY]->(dt:Detail) | {sheet_number: dt.sheet_number, "
             "number: dt.number, title: dt.title, bbox: dt.bbox, "
             "kind: coalesce(r.kind, dt.kind), measurements: dt.measurements, "
-            "notes: dt.notes, depth: coalesce(r.depth, 0), "
+            "notes: dt.notes, depth: coalesce(r.depth, 0), method: r.method, "
+            "rationale: coalesce(r.rationale, ''), via: r.via, "
             "target_sheet_id: head([(sx:Sheet)-[:HAS_DETAIL]->(dt) | sx.id])}] AS details, "
             "size([(a)-[l]-() WHERE type(l) IN $kinds | l]) AS link_count",
             pid=project_id,

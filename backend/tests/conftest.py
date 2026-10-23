@@ -58,6 +58,7 @@ class FakeRepository:
         self.spec_links: list[dict] = []
         self.details: list[dict] = []
         self.detail_links: list[dict] = []
+        self.see_also: list[tuple[str, str]] = []  # (view id, the view id it calls out)
         # link graph
         self.annotations: dict[str, dict] = {}
         self.definitions: dict[str, dict] = {}
@@ -115,7 +116,7 @@ class FakeRepository:
             row["sheet_id"] = sheet_id
             self.assets[asset.id] = row
 
-    async def save_details(self, document_id, details, links) -> None:
+    async def save_details(self, document_id, details, links, see_also=()) -> None:
         for dt in details:
             self.details.append(
                 {
@@ -127,6 +128,7 @@ class FakeRepository:
                 }
             )
         self.detail_links.extend(lk.model_dump() for lk in links)
+        self.see_also.extend((p.id, c.id) for p, c in see_also)
 
     async def save_specs(self, document_id, spec_index, links) -> None:
         project_id = self.documents.get(document_id, {}).get("project_id")
@@ -320,7 +322,8 @@ class FakeRepository:
             detail = next((d for d in self.details if d["sheet_number"] == lk["sheet_number"]
                            and d["number"] == lk["number"]), None)
             if detail is not None:
-                details.append({"kind": lk["kind"], "depth": lk["depth"],
+                details.append({"kind": lk["kind"], "depth": lk["depth"], "method": lk["method"],
+                                "rationale": lk["rationale"], "via": lk["via"],
                                 "node": node_ref(self._raw(detail["id"]))})
         sources = [s for (s, t, k) in self.links if t == asset_id and k in ("ANNOTATES", "MENTIONS", "APPLIES_TO")]
         sources += [t for (s, t, k) in self.links if s == asset_id and k == "DEFINED_BY"]

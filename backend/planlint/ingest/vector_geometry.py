@@ -92,27 +92,35 @@ def extract_primitives(page) -> tuple[list[Primitive], list[TextLabel]]:
 # --------------------------------------------------------------------- scale
 
 _SCALE_ARCH = re.compile(
-    r"""(?P<num>\d+)\s*/\s*(?P<den>\d+)\s*"?\s*=\s*(?P<feet>\d+)\s*'(?:\s*-?\s*(?P<inches>\d+)\s*"?)?""",
+    r"""(?:(?P<whole>\d+)\s*-\s*)?(?P<num>\d+)\s*/\s*(?P<den>\d+)\s*"?   # paper inches: 1/4", 1-1/2"
+        \s*=\s*(?P<feet>\d+)\s*'(?:\s*-?\s*(?P<inches>\d+)\s*"?)?""",
     re.VERBOSE,
 )
+# Whole inches to the foot (3" = 1'-0"): only ever stated against one foot, which keeps a
+# dimension equivalence (36" = 3'-0") from passing as a scale.
+_SCALE_WHOLE = re.compile(r"""(?<![\d/])(?P<inches>\d{1,2})\s*"\s*=\s*1\s*'(?:\s*-?\s*0\s*"?)?""")
 _SCALE_RATIO = re.compile(r"\b1\s*:\s*(?P<ratio>\d+)\b")
 
 
 def parse_scale(text: str) -> float | None:
     """Parse a drawing-scale annotation into real-inches-per-PDF-point.
 
-    '1/4" = 1'-0"'  ->  0.25 paper-in = 12 real-in  ->  48 real-in per paper-in
-                    ->  48 / 72 real-in per PDF point.
-    '1:50'          ->  50 / 72.
+    '1/4" = 1'-0"'    ->  0.25 paper-in = 12 real-in  ->  48 real-in per paper-in
+                      ->  48 / 72 real-in per PDF point.
+    '1-1/2" = 1'-0"'  ->  8 / 72;  '3" = 1'-0"'  ->  4 / 72.
+    '1:50'            ->  50 / 72.
     """
     if not text:
         return None
     m = _SCALE_ARCH.search(text)
     if m:
-        paper_in = int(m.group("num")) / int(m.group("den"))
+        paper_in = int(m.group("whole") or 0) + int(m.group("num")) / int(m.group("den"))
         real_in = int(m.group("feet")) * 12 + int(m.group("inches") or 0)
         if paper_in > 0 and real_in > 0:
             return (real_in / paper_in) / 72.0
+    m = _SCALE_WHOLE.search(text)
+    if m and 0 < int(m.group("inches")) <= 12:
+        return (12 / int(m.group("inches"))) / 72.0
     m = _SCALE_RATIO.search(text)
     if m:
         ratio = int(m.group("ratio"))

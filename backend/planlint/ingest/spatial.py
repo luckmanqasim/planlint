@@ -60,6 +60,7 @@ from planlint.link.definitions import (
     parse_schedule_definitions,
 )
 from planlint.link.evidence import EvidenceLog
+from planlint.link.applies import ViewHop, draws_part_of
 from planlint.link.graph import DocumentLinks, PageArtifacts, annotation_lookup
 from planlint.link.grid import GridLine, detect_grid, grid_ref
 from planlint.link.roles import AREA_ANNOT as _AREA_ANNOT, RoleContext, build_annotations, norm_text
@@ -72,6 +73,7 @@ from planlint.models import (
     Definition,
     Detail,
     DetailLink,
+    LinkMethod,
     Parameter,
     PhysicalAsset,
     RunEvent,
@@ -81,7 +83,23 @@ from planlint.models import (
 
 EmitFn = Callable[[RunEvent], Awaitable[None]]
 
+
+def _view_target(key: str, views: dict[str, Detail]) -> tuple[str, str, str]:
+    """(sheet, number, kind) of the view a reference names ('3/A1.7')."""
+    number, sheet = key.split("/", 1)
+    return sheet, number, views[key].kind if key in views else "detail"
+
+
+def _detail_link(hop: ViewHop, views: dict[str, Detail]) -> DetailLink:
+    sheet, number, kind = _view_target(hop.key, views)
+    return DetailLink(asset_id=hop.asset_id, sheet_number=sheet, number=number, depth=hop.depth, kind=kind,
+                      method=LinkMethod(hop.method).value, rationale=hop.rationale, via=hop.via)
+
 _OPENING_TYPES = (AssetType.DOOR, AssetType.FIRE_EXIT, AssetType.WINDOW)
+# Bindings that tie a view to one element by what points at it — these may seed the
+# detail harvest. A cut, a face or an outline spans many elements (a section's floor
+# heights are not a window's), and an AI placement never reaches a measurement.
+_SEED_METHODS = frozenset({LinkMethod.LEADER, LinkMethod.KEY_MATCH, LinkMethod.CONTAINMENT, LinkMethod.PROXIMITY})
 _SPACE_TYPES = (AssetType.ROOM, AssetType.CORRIDOR)
 
 # Checkable parameters worth harvesting from a referenced detail/section sheet, by
@@ -554,6 +572,7 @@ async def ingest_floorplan(
                 spec_codes=frozenset(spec_index),
                 keynote_keys=definition_index.keys("keynote"),
                 spaces=tuple(a.bbox for a in assets if a.type in _SPACE_TYPES),
+                views=tuple(d.bbox for d in view_details if d.sheet_number == numbers_by_page[page_index]),
             )
 
         async def text_layer(page_index: int, page, assets, primitives, runs=None, scale=None):
@@ -583,7 +602,8 @@ async def ingest_floorplan(
             await repo.upsert_assets(sheet_ids[page_index], assets)
 
         async def link_page(page_index, page, assets, primitives, annotations) -> None:
-            doc_links.add_page(
+            await asyncio.to_thread(
+                doc_links.add_page,
                 PageArtifacts(
                     sheet_id=sheet_ids[page_index],
                     page_number=page_index,
@@ -591,7 +611,7 @@ async def ingest_floorplan(
                     annotations=annotations,
                     assets=list(assets),
                     primitives=list(primitives),
-                )
+                ),
             )
 
         async def process_page(page_index: int) -> str:
@@ -970,6 +990,7 @@ async def ingest_floorplan(
             # Cross-sheet reference markers: the VLM classified them; ground each
             # target against the page text layer + sheet registry, then bind it to
             # the nearest plan asset (linking that asset to its detail/section sheet).
+            vlm_refs: list[tuple[SheetReference, PhysicalAsset]] = []
             if vlm_page.references:
                 text_upper = (await asyncio.to_thread(page.get_text)).upper()
                 for vref in vlm_page.references:
@@ -981,7 +1002,7 @@ async def ingest_floorplan(
                         continue
                     host = nearest_asset(sref.bbox, assets)
                     if host is not None:
-                        add_reference(sref, host)
+                        vlm_refs.append((sref, host))
 
             # Spec codes (X-40, F-60) printed on the plan → link the asset each sits
             # on to its fixture/finish spec (grounded: only codes present in the index).
@@ -993,6 +1014,13 @@ async def ingest_floorplan(
 
             await record_sheet(page_index, page, assets, scale_text, scale)
             await link_page(page_index, page, assets, primitives, annotations)
+            # A marker the text layer read is already bound by what it is — a cut's end,
+            # an elevation's eye, an outlined callout, a note — so the nearest element
+            # stands in only for the markers the text can't read.
+            for sref, host in vlm_refs:
+                key = f"{sref.detail_num}/{sref.target_sheet_number}"
+                if not doc_links.bound(sheet_ids[page_index], key, sref.bbox):
+                    add_reference(sref, host)
             # Text callouts ('1/A8.1', or a bubble drafted as 1 over A8.1) are the
             # deterministic twin of the VLM's markers — merged, so the chain below
             # is followed even where the VLM didn't read a bubble.
@@ -1039,7 +1067,7 @@ async def ingest_floorplan(
         # Now that every sheet exists, wire each grounded reference to its target
         # sheet (resolved by sheet_number within this document).
         found_by_vision: list[Detail] = []
-        detail_links: list[DetailLink] = []
+        chain_links: list[DetailLink] = []
         if collected_references:
             await repo.save_references(document_id, collected_references)
             await emit(
@@ -1049,57 +1077,58 @@ async def ingest_floorplan(
                     "reference(s) to assets",
                 )
             )
-            # Follow the reference chain: the document's detail graph is resolved
-            # once (each detail localized, harvested — geometry first, then the
-            # in-region VLM reader — and scanned for the callouts it prints), then
-            # each asset walks it, so a deep dimension (a tread two hops away, drawn
-            # between stair lines) reaches the asset. Real-mode only (VLM).
-            if not settings.planlint_offline_sample:
-                seeds = [
-                    (
-                        asset_by_id[sref.source_asset_id],
-                        sref.target_sheet_number,
-                        sref.detail_num,
-                        sref.kind,
-                    )
-                    for sref in collected_references
-                    if sref.source_asset_id in asset_by_id
-                ]
-                chain = await resolve_reference_chain(
-                    doc, model, page_of_number, sheet_registry, seeds, _HARVEST_PARAMS, known=known_views
+        # Follow the reference chain: the document's detail graph is resolved once (each
+        # view localized — by its title bar, else by vision — harvested, geometry first,
+        # then the in-region VLM reader, and scanned for the callouts it prints), then
+        # each asset walks it, so a deep dimension (a tread two hops away, drawn between
+        # stair lines) reaches the asset. Seeds: the markers bound to an asset, and the
+        # references a plan points at one element with (a note in the stair, a leader to
+        # the door). Real-mode only (VLM).
+        plan_assets = {a.id: a for pg in doc_links.pages for a in pg.assets}
+        seeds = [
+            (asset_by_id[sref.source_asset_id], sref.target_sheet_number, sref.detail_num, sref.kind)
+            for sref in collected_references
+            if sref.source_asset_id in asset_by_id
+        ] + [
+            (plan_assets[hop.asset_id], *_view_target(hop.key, doc_links.views))
+            for hop in doc_links.hops
+            if hop.method in _SEED_METHODS and hop.asset_id in plan_assets
+        ]
+        if seeds and not settings.planlint_offline_sample:
+            views_per_sheet: dict[str, int] = {}
+            for d in view_details:
+                views_per_sheet[d.sheet_number] = views_per_sheet.get(d.sheet_number, 0) + 1
+            chain = await resolve_reference_chain(
+                doc, model, page_of_number, sheet_registry, seeds, _HARVEST_PARAMS, known=known_views,
+                follows=lambda parent, child: draws_part_of(parent, child, views_per_sheet),
+            )
+            found_by_vision = [d for d in chain.details if (d.sheet_number, d.number) not in known_views]
+            chain_links = chain.links
+            for asset_id in set(chain.fills) | set(chain.evidence):
+                asset = asset_by_id.get(asset_id) or plan_assets.get(asset_id)
+                if asset is None:
+                    continue
+                fills = chain.fills.get(asset_id, {})
+                asset.measurements.update(fills)
+                log = EvidenceLog()
+                log.extend(asset.evidence + chain.evidence.get(asset_id, []))
+                asset.evidence = log.finalize(asset.measurements)
+                if fills:
+                    asset.source = "detail-referenced"
+                    asset.confidence = max(asset.confidence, 0.9)
+                await repo.update_asset_measurements(
+                    asset.id, asset.measurements, asset.source, asset.confidence,
+                    evidence=asset.evidence,
                 )
-                found_by_vision = [d for d in chain.details if (d.sheet_number, d.number) not in known_views]
-                detail_links = chain.links
-                for asset_id in set(chain.fills) | set(chain.evidence):
-                    asset = asset_by_id.get(asset_id)
-                    if asset is None:
-                        continue
-                    fills = chain.fills.get(asset_id, {})
-                    asset.measurements.update(fills)
-                    log = EvidenceLog()
-                    log.extend(asset.evidence + chain.evidence.get(asset_id, []))
-                    asset.evidence = log.finalize(asset.measurements)
-                    if fills:
-                        asset.source = "detail-referenced"
-                        asset.confidence = max(asset.confidence, 0.9)
-                    await repo.update_asset_measurements(
-                        asset.id, asset.measurements, asset.source, asset.confidence,
-                        evidence=asset.evidence,
-                    )
-        # Every view becomes a node — the ones their title bars announced, and the ones
-        # only vision located — with each asset's hops into them.
-        all_details = view_details + found_by_vision
-        if all_details:
-            await repo.save_details(document_id, all_details, detail_links)
-            doc_links.add_details(found_by_vision)
-            if found_by_vision:
-                await emit(
-                    RunEvent(
-                        stage="ingest:spatial",
-                        message=f"Located {len(found_by_vision)} more view(s) by vision across "
-                        "the reference chain",
-                    )
+        doc_links.add_details(found_by_vision)
+        if found_by_vision:
+            await emit(
+                RunEvent(
+                    stage="ingest:spatial",
+                    message=f"Located {len(found_by_vision)} more view(s) by vision across "
+                    "the reference chain",
                 )
+            )
 
         if spec_index:
             await repo.save_specs(document_id, spec_index, collected_specs)
@@ -1135,6 +1164,29 @@ async def ingest_floorplan(
                         stage="ingest:spatial",
                         message=f"AI linking skipped ({error})",
                         level="warning",
+                    )
+                )
+        # Every view becomes a node — the ones their title bars announced, and the ones
+        # only vision located — with each element's hops into them: what each reference
+        # on a plan applies to, the finer views those call out, and the harvest's chain.
+        hops = doc_links.view_hops()
+        detail_links = [_detail_link(hop, doc_links.views) for hop in hops if hop.key in doc_links.views]
+        hopped = {(lk.asset_id, lk.sheet_number, lk.number) for lk in detail_links}
+        detail_links += [lk for lk in chain_links if (lk.asset_id, lk.sheet_number, lk.number) not in hopped]
+        all_details = view_details + found_by_vision
+        if all_details:
+            see_also = [
+                (doc_links.views[parent], doc_links.views[child])
+                for parent, called in doc_links.calls.items() if parent in doc_links.views
+                for child in called if child in doc_links.views
+            ]
+            await repo.save_details(document_id, all_details, detail_links, see_also)
+            if detail_links:
+                await emit(
+                    RunEvent(
+                        stage="ingest:spatial",
+                        message=f"Views applied: {len(detail_links)} element-view hop(s) across "
+                        f"{len({lk.asset_id for lk in detail_links})} element(s)",
                     )
                 )
         counts = await doc_links.persist(repo, embedder)

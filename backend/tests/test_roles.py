@@ -268,3 +268,12 @@ def test_tag_lookalikes_stay_unlinked_roles():
 def test_every_annotation_carries_sheet_and_page():
     anns = build_annotations([run("NOTE TEXT HERE", 40, 40)], ctx(), sheet_id="sheet-9", page_number=4)
     assert (anns[0].sheet_id, anns[0].page_number) == ("sheet-9", 4)
+
+
+def test_text_inside_a_drawing_view_is_never_title_block_text():
+    # A section's stair note, printed low and right on the sheet — where the title block
+    # quadrant is — but inside the section's own view.
+    section = (40.0, 20.0, 590.0, 700.0)
+    anns = classify([run("PLAN: 3/A1.7", 440, 560, block=1), run("2012", 440, 760, block=2)],
+                    views=(section,))
+    assert roles(anns) == {"PLAN: 3/A1.7": R.OTHER, "2012": R.TITLE_BLOCK}

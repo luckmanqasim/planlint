@@ -87,7 +87,7 @@ _OCR_CONFIDENCE = 0.8
 class RoleContext:
     """What the classifier knows about the page beyond its text: its size and type,
     its own sheet number and titles, the drawing set's registry, the keys parsed from
-    the set's schedules/specs/keynote legends, the spaces drawn on it, and which runs
+    the set's schedules/specs/keynote legends, the spaces and views drawn on it, and which runs
     the grid detector found to be grid bubbles and which bare figures sit on their
     dimension lines."""
 
@@ -101,6 +101,7 @@ class RoleContext:
     spec_codes: frozenset[str] = frozenset()
     keynote_keys: frozenset[str] = frozenset()
     spaces: tuple[BBox, ...] = ()
+    views: tuple[BBox, ...] = ()  # the numbered drawings on the sheet (`link.views`)
     grid_runs: Mapping[int, str] = field(default_factory=dict)  # run index → grid key
     # run index → inches: bare metric figures bound to their dimension line
     dimension_runs: Mapping[int, float] = field(default_factory=dict)
@@ -154,8 +155,9 @@ def _inside_any(box: BBox, spaces: Sequence[BBox]) -> bool:
 
 
 def _in_title_block(box: BBox, ctx: RoleContext) -> bool:
-    # the same quadrant sheet_type.sheet_number_from_titleblock reads
-    return box[0] >= 0.6 * ctx.page_width and box[1] >= 0.6 * ctx.page_height
+    # the same quadrant sheet_type.sheet_number_from_titleblock reads — less the drawings
+    # themselves: a note low and right in a section is still the section's
+    return box[0] >= 0.6 * ctx.page_width and box[1] >= 0.6 * ctx.page_height and not _inside_any(box, ctx.views)
 
 
 def _heading_role(text: str) -> AnnotationRole | None:

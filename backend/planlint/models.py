@@ -156,14 +156,19 @@ class Detail(BaseModel):
 
 
 class DetailLink(BaseModel):
-    """An asset's hop to a detail it reaches through its callout chain: depth 0 is
-    the detail its own plan callout names, depth 1 one the detail itself cites."""
+    """An asset's hop to a view it reaches: depth 0 is a view a reference on its plan
+    applies to it (a section cutting through it, a callout on it, the outline it sits
+    in), depth 1 a view that view calls out — with how the hop was made and the
+    reference it came from."""
 
     asset_id: str
     sheet_number: str
     number: str
     depth: int = 0
     kind: str = "detail"
+    method: str = "proximity"  # a LinkMethod value
+    rationale: str = ""
+    via: str | None = None  # the annotation the hop came from
 
 
 # ---------------------------------------------------------------- link graph

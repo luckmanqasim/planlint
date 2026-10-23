@@ -12,7 +12,7 @@ from planlint.ingest.vector_geometry import TextLabel
 from planlint.link.definitions import DefinitionIndex
 from planlint.link.graph import DocumentLinks, PageArtifacts, annotation_lookup
 from planlint.models import Annotation, AnnotationRole as R, AssetType as T, Definition, Detail
-from planlint.models import LinkKind as K, MeasurementEvidence, Parameter, PhysicalAsset
+from planlint.models import Link, LinkKind as K, LinkMethod as M, MeasurementEvidence, Parameter, PhysicalAsset
 
 models.ALLOW_MODEL_REQUESTS = False
 CW = Parameter.CLEAR_WIDTH
@@ -170,3 +170,82 @@ async def test_a_reference_note_with_no_element_yet_still_reaches_the_ai_linker(
     graph.finish()
     await graph.ai_link(FunctionModel(model_fn))
     assert offered and "ann-thick" in offered[0]  # a link to a view is not a link to its element
+
+
+SECTION = Detail(id="detail-1a31", sheet_number="A3.1", number="1", title="BUILDING SECTION", kind="section",
+                 scale='SCALE: 1/4" =1\'-0"', bbox=(40, 20, 1100, 760))
+STAIR_PLAN = Detail(id="detail-3a17", sheet_number="A1.7", number="3", title="STAIR PLAN", kind="plan",
+                    scale='SCALE: 1/2" =1\'-0"', bbox=(40, 20, 500, 400))
+STAIR_SECTION = Detail(id="detail-5a17", sheet_number="A1.7", number="5", title="STAIR SECTION", kind="section",
+                       scale='SCALE: 1-1/2" =1\'-0"', bbox=(520, 20, 1100, 400))
+PLAN_SHEETS = {"A1.2": "sheet-12", "A1.7": "sheet-17", "A3.1": "sheet-31"}
+
+
+def test_a_section_bubble_applies_to_what_its_cut_crosses_not_the_element_beside_it():
+    living = PhysicalAsset(type=T.ROOM, label="LIVING ROOM", bbox=(312, 206, 521, 481))
+    north = PhysicalAsset(type=T.WINDOW, label="2", bbox=(404, 199, 442, 202))
+    beside = PhysicalAsset(type=T.WINDOW, label="3", bbox=(430, 100, 470, 103))  # by the bubble, off the cut
+    steps = PhysicalAsset(type=T.STAIR, label="", bbox=(380, 650, 430, 680))  # by the bubble, on the cut
+    top = ann("1/A3.1", (396, 82, 415, 105), R.CALLOUT, key="1/A3.1", sheet="sheet-12")
+    bottom = ann("1/A3.1", (396, 695, 415, 717), R.CALLOUT, key="1/A3.1", sheet="sheet-12")
+    graph = DocumentLinks("doc-1", PLAN_SHEETS, DefinitionIndex([]), {}, views=[SECTION])
+    graph.add_page(page([top, bottom], [living, north, beside, steps], sheet="sheet-12"))
+    assert {(h.asset_id, h.key) for h in graph.hops} == {
+        (living.id, "1/A3.1"), (north.id, "1/A3.1"), (steps.id, "1/A3.1")}
+    assert {(top.id, living.id, K.APPLIES_TO), (top.id, north.id, K.APPLIES_TO),
+            (bottom.id, steps.id, K.APPLIES_TO)} <= edges(graph.links)
+    assert not any(lk.target_id == beside.id for lk in graph.links)  # nearest is not what a cut is about
+    assert not any(lk.kind is K.ANNOTATES for lk in graph.links)  # nor what the cut's ends are written on
+    assert graph.callout_references("sheet-12") == []  # nor a seed for the detail harvest
+
+
+def test_every_element_reaches_its_views_and_the_finer_views_they_call_out():
+    stair = PhysicalAsset(type=T.STAIR, label="", bbox=(528, 206, 605, 390))
+    see = Annotation(sheet_id="sheet-12", page_number=0, text="SEE 3/A1.7", bbox=(531, 221, 580, 231),
+                     role=R.OTHER, refs=["A1.7"], callouts=["3/A1.7"])
+    far = Annotation(id="ann-far", sheet_id="sheet-12", page_number=0, text="RAIL: SEE 5/A1.7",
+                     bbox=(1000, 700, 1090, 710), role=R.NOTE, refs=["A1.7"], callouts=["5/A1.7"])
+    called = Annotation(sheet_id="sheet-17", page_number=0, text="5/A1.7", bbox=(300, 200, 320, 220),
+                        role=R.CALLOUT, key="5/A1.7", callouts=["5/A1.7"])  # printed inside the stair plan
+    graph = DocumentLinks("doc-1", PLAN_SHEETS, DefinitionIndex([]), {}, views=[STAIR_PLAN, STAIR_SECTION])
+    graph.add_page(page([see, far], [stair], sheet="sheet-12"))
+    graph.add_page(page([called], sheet="sheet-17"))
+    graph.finish()
+    graph.links.append(Link(source_id=far.id, source_label="Annotation", target_id=stair.id,
+                            target_label="PhysicalAsset", kind=K.ANNOTATES, method=M.AI, confidence=0.7))
+    hops = {(h.asset_id, h.key, h.depth, h.method) for h in graph.view_hops()}
+    assert hops == {(stair.id, "3/A1.7", 0, "containment"), (stair.id, "5/A1.7", 1, "containment")}
+    assert graph.calls == {"3/A1.7": ["5/A1.7"]}
+    # reached by rule first — the AI's placement of the far note adds nothing it already has
+    assert (see.id, stair.id, K.APPLIES_TO) in edges(graph.links)
+
+
+def test_a_section_passes_on_to_each_element_only_the_details_titled_for_it():
+    living = PhysicalAsset(type=T.ROOM, label="LIVING ROOM", bbox=(312, 206, 521, 481))
+    door = PhysicalAsset(type=T.DOOR, label="A", bbox=(380, 478, 430, 484))
+    cut = [ann("1/A3.1", (396, 82, 415, 105), R.CALLOUT, key="1/A3.1", sheet="sheet-12"),
+           ann("1/A3.1", (396, 695, 415, 717), R.CALLOUT, key="1/A3.1", sheet="sheet-12")]
+    head = Detail(id="detail-3a43", sheet_number="A4.3", number="3", title="EXTERIOR DOOR HEAD & SILL",
+                  kind="detail", scale='SCALE: 1-1/2" =1\'-0"', bbox=(40, 20, 500, 400))
+    sill = Detail(id="detail-1a43", sheet_number="A4.3", number="1", title="TYPICAL WINDOW SILL",
+                  kind="detail", scale='SCALE: 1-1/2" =1\'-0"', bbox=(520, 20, 1100, 400))
+    in_section = [ann("3/A4.3", (300, 300, 320, 320), R.CALLOUT, key="3/A4.3", sheet="sheet-31"),
+                  ann("1/A4.3", (340, 300, 360, 320), R.CALLOUT, key="1/A4.3", sheet="sheet-31")]
+    sheets = PLAN_SHEETS | {"A4.3": "sheet-43"}
+    graph = DocumentLinks("doc-1", sheets, DefinitionIndex([]), {}, views=[SECTION, head, sill])
+    graph.add_page(page(cut, [living, door], sheet="sheet-12"))
+    graph.add_page(page(in_section, sheet="sheet-31"))
+    graph.finish()
+    reach = {(h.asset_id, h.key) for h in graph.view_hops()}
+    assert reach == {(living.id, "1/A3.1"), (door.id, "1/A3.1"), (door.id, "3/A4.3")}
+
+
+def test_a_typical_detail_reaches_every_element_its_title_fits():
+    living = PhysicalAsset(type=T.ROOM, label="LIVING ROOM", bbox=(312, 206, 521, 481))
+    window = PhysicalAsset(type=T.WINDOW, label="1", bbox=(400, 478, 447, 484))
+    head = Detail(id="detail-1a43", sheet_number="A4.3", number="1", title="WINDOW DETAIL @ HEAD & SILL",
+                  kind="detail", bbox=(40, 20, 500, 400))
+    graph = DocumentLinks("doc-1", PLAN_SHEETS | {"A4.3": "sheet-43"}, DefinitionIndex([]), {}, views=[head])
+    graph.add_page(page([], [living, window], sheet="sheet-12"))
+    graph.finish()
+    assert {(h.asset_id, h.key, h.method) for h in graph.view_hops()} == {(window.id, "1/A4.3", "scope")}
