@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { connectionsOnSheet, formatReading, groupTextByRole, phraseGroups } from "./connections";
+import { connectionsOnSheet, drawingTree, formatReading, groupTextByRole, phraseGroups } from "./connections";
 import { formatInches } from "./verdicts";
 import type { Annotation, AnnotationRole, LinkEdge, LinkKind, LinkMethod, NodeRef } from "./types";
 
@@ -101,5 +101,33 @@ describe("formatReading", () => {
     expect(formatReading(11.2, "m2")).toBe("11.2 m²");
     expect(formatReading(1 / 12, "ratio")).toBe("1:12 (8.3%)");
     expect(formatReading(5, null)).toBe("5");
+  });
+});
+
+describe("drawingTree", () => {
+  const view = (key: string, depth: number, parent: string | null) => ({
+    depth,
+    parent,
+    node: {
+      label: "Detail" as const, id: `detail-${key}`, title: `${key} TITLE`, subtitle: "detail", text: null,
+      role: null, kind: "detail", type: null, key, fields: null, sheet_id: "s", page_number: null,
+      bbox: null, document_id: null,
+    },
+  });
+  it("puts each view under the view it was reached through, depth first", () => {
+    const tree = drawingTree([
+      view("1/A3.2", 0, null), view("4/A1.7", 0, null), view("3/A4.3", 2, "1/A3.2"),
+      view("1/A4.2", 1, "4/A1.7"), view("4/A4.1", 2, "3/A4.1"), view("3/A4.1", 1, "4/A1.7"),
+    ]);
+    expect(tree.map(({ item, level }) => [item.node.key, level])).toEqual([
+      ["1/A3.2", 0], ["3/A4.3", 1], ["4/A1.7", 0], ["1/A4.2", 1], ["3/A4.1", 1], ["4/A4.1", 2],
+    ]);
+  });
+  it("keeps a view whose parent isn't listed at the top", () => {
+    expect(drawingTree([view("5/A4.0", 1, "9/A9.9")]).map(({ level }) => level)).toEqual([0]);
+  });
+  it("never drops a view, even one whose parents only reach each other", () => {
+    const tree = drawingTree([view("1/A1.1", 1, "2/A2.2"), view("2/A2.2", 1, "1/A1.1")]);
+    expect(tree.map(({ item }) => item.node.key).sort()).toEqual(["1/A1.1", "2/A2.2"]);
   });
 });

@@ -39,6 +39,14 @@ def test_scale_with_prefix_text():
     assert parse_scale('SCALE: 1/4" = 1\'-0"') == pytest.approx(48 / 72)
 
 
+def test_detail_scales_read_their_whole_inches():
+    # A detail drawn at 1-1/2" to the foot is 3x finer than one at 1/2", not the same.
+    assert parse_scale('SCALE: 1-1/2" =1\'-0"') == pytest.approx(8 / 72)
+    assert parse_scale('DETAIL 5 1/2" = 1\'-0"') == pytest.approx(24 / 72)  # a title's number isn't inches
+    assert parse_scale('SCALE: 3" = 1\'-0"') == pytest.approx(4 / 72)
+    assert parse_scale('36" = 3\'-0"') is None  # a dimension equivalence, not a scale
+
+
 def test_scale_garbage():
     assert parse_scale("NOT A SCALE") is None
 

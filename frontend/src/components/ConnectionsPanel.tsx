@@ -3,18 +3,22 @@
 // Everything the drawing set says about the selected asset, under its inspector:
 // where each of its numbers came from (the value the checker used, and every rival
 // reading), the schedule row that defines it, the notes that govern it, the text
-// around it, the spaces it joins, the details that draw it, and the code clauses
-// the drawing cites for it. When strong sources disagree, a banner says so — that
-// disagreement is why the checker held the asset for review.
+// around it, the spaces it joins, the drawings that show it (each with why: the
+// section that cuts it, the elevation it faces, the callout on it, the detail a
+// view calls out), and the code clauses the drawing cites for it. When strong
+// sources disagree, a banner says so — that disagreement is why the checker held
+// the asset for review.
 
 import type { CodebookView } from "@/components/CodebookModal";
 import { LinkGroups } from "@/components/LinkRow";
 import { formatMeasure } from "@/lib/assets";
+import { drawingTree } from "@/lib/connections";
 import {
   evidenceByParameter,
   groupConnections,
   parameterLabel,
   sourceLabel,
+  viewKindLabel,
 } from "@/lib/links";
 import { verdictGlyph } from "@/lib/verdicts";
 import type { AssetContext, Evidence, NodeRef } from "@/lib/types";
@@ -80,7 +84,9 @@ export default function ConnectionsPanel({ context, error, onNavigate, onViewCla
   const groups = groupConnections(context.links);
   const ruled = groups.filter((g) => g.key !== "ai");
   const suggested = groups.filter((g) => g.key === "ai");
-  const details = [...context.details].sort((a, b) => a.depth - b.depth);
+  const details = drawingTree(
+    [...context.details].sort((a, b) => a.depth - b.depth || a.node.title.localeCompare(b.node.title)),
+  );
   const empty =
     evidence.length === 0 &&
     groups.length === 0 &&
@@ -127,19 +133,22 @@ export default function ConnectionsPanel({ context, error, onNavigate, onViewCla
 
       {details.length > 0 && (
         <section className="mt-3">
-          <h5 className="mb-1 text-xs font-medium text-ink-dim">Drawn in detail ({details.length})</h5>
+          <h5 className="mb-1 text-xs font-medium text-ink-dim">Drawings that show it ({details.length})</h5>
           <div className="flex flex-col gap-1">
-            {details.map((detail, i) => (
+            {details.map(({ item: detail, level }, i) => (
               <button
                 key={`${detail.node.id}-${i}`}
                 onClick={() => onNavigate(detail.node)}
-                style={{ paddingLeft: `${0.5 + detail.depth * 0.9}rem` }}
+                style={{ paddingLeft: `${0.5 + level * 0.9}rem` }}
                 title={detail.depth > 0 ? `${detail.depth} hop(s) down the reference chain` : undefined}
-                className="flex w-full items-baseline gap-2 rounded border border-edge bg-surface-2/40 py-1.5 pr-2 text-left text-xs hover:bg-surface-2 focus:outline-2 focus:-outline-offset-2 focus:outline-accent"
+                className="flex w-full flex-col gap-0.5 rounded border border-edge bg-surface-2/40 py-1.5 pr-2 text-left text-xs hover:bg-surface-2 focus:outline-2 focus:-outline-offset-2 focus:outline-accent"
               >
-                {detail.depth > 0 && <span aria-hidden className="text-ink-dim/70">↳</span>}
-                <span className="min-w-0 flex-1 truncate font-mono text-ink">{detail.node.title}</span>
-                <span className="shrink-0 capitalize text-ink-dim">{detail.kind}</span>
+                <span className="flex w-full items-baseline gap-2">
+                  {level > 0 && <span aria-hidden className="text-ink-dim/70">↳</span>}
+                  <span className="min-w-0 flex-1 truncate font-mono text-ink">{detail.node.title}</span>
+                  <span className="shrink-0 text-ink-dim">{viewKindLabel(detail.kind)}</span>
+                </span>
+                {detail.rationale && <span className="text-ink-dim">{detail.rationale}</span>}
               </button>
             ))}
           </div>

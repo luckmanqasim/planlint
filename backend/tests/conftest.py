@@ -11,7 +11,7 @@ import math
 import pytest
 from pydantic_ai import models
 
-from planlint.graph.repository import fuse_ranked, node_ref
+from planlint.graph.repository import VIEW_NOTE_ROLES, fuse_ranked, node_ref, view_context
 from planlint.models import CheckResult, Constraint, PhysicalAsset, RegulationClause
 
 models.ALLOW_MODEL_REQUESTS = False  # no test may ever hit a real LLM
@@ -58,6 +58,7 @@ class FakeRepository:
         self.spec_links: list[dict] = []
         self.details: list[dict] = []
         self.detail_links: list[dict] = []
+        self.see_also: list[tuple[str, str]] = []  # (view id, the view id it calls out)
         # link graph
         self.annotations: dict[str, dict] = {}
         self.definitions: dict[str, dict] = {}
@@ -126,18 +127,19 @@ class FakeRepository:
             row["sheet_id"] = sheet_id
             self.assets[asset.id] = row
 
-    async def save_details(self, document_id, details, links) -> None:
+    async def save_details(self, document_id, details, links, see_also=()) -> None:
         for dt in details:
             self.details.append(
                 {
                     "id": dt.id, "sheet_number": dt.sheet_number, "number": dt.number,
-                    "title": dt.title, "bbox": list(dt.bbox), "kind": dt.kind,
+                    "title": dt.title, "scale": dt.scale, "bbox": list(dt.bbox), "kind": dt.kind,
                     "measurements": {getattr(k, "value", k): v for k, v in dt.measurements.items()},
                     "notes": dt.notes,
                     "parent_sheet": dt.parent_sheet, "parent_number": dt.parent_number,
                 }
             )
         self.detail_links.extend(lk.model_dump() for lk in links)
+        self.see_also.extend((p.id, c.id) for p, c in see_also)
 
     async def save_specs(self, document_id, spec_index, links) -> None:
         project_id = self.documents.get(document_id, {}).get("project_id")
@@ -264,7 +266,7 @@ class FakeRepository:
                               if row.get("sheet_number") == d["sheet_number"]), None)
                 return {"id": d["id"], "title": d.get("title"), "number": d["number"],
                         "sheet_number": d["sheet_number"], "bbox": d["bbox"], "sheet_id": sheet,
-                        "labels": ["Detail"]}
+                        "kind": d.get("kind"), "labels": ["Detail"]}
         if node_id in self.clauses:
             r = self.clauses[node_id]
             return {"id": r["id"], "title": r.get("title"), "clause_id": r["clause_id"],
@@ -309,6 +311,36 @@ class FakeRepository:
             "links": self._links_of(annotation_id),
         }
 
+    async def detail_context(self, detail_id) -> dict | None:
+        detail = next((d for d in self.details if d["id"] == detail_id), None)
+        if detail is None:
+            return None
+        raw = self._raw(detail_id)
+        key = (detail["sheet_number"], detail["number"])
+        by_key = {(d["sheet_number"], d["number"]): d["id"] for d in self.details}
+        within = [s for (s, t, k) in self.links if t == detail_id and k == "WITHIN" and s in self.annotations]
+        return view_context({
+            "detail": {k: detail.get(k) for k in ("id", "number", "sheet_number", "title", "scale", "kind", "bbox",
+                                                   "measurements")},
+            "sheet_id": raw["sheet_id"],
+            "document_id": self.sheets.get(raw["sheet_id"] or "", {}).get("document_id"),
+            "elements": [{"depth": lk["depth"], "method": lk["method"], "rationale": lk["rationale"],
+                          "via": lk["via"], "node": self._raw(lk["asset_id"])}
+                         for lk in self.detail_links
+                         if (lk["sheet_number"], lk["number"]) == key and lk["asset_id"] in self.assets],
+            "references": [{"rationale": lk["rationale"], "node": self._raw(s)}
+                           for (s, t, k), lk in self.links.items()
+                           if t == detail_id and k == "REFERS_TO" and s in self.annotations],
+            "calls": [self._raw(c) for p, c in self.see_also if p == detail_id]
+            + [self._raw(d["id"]) for d in self.details
+               if (d.get("parent_sheet"), d.get("parent_number")) == key and d["id"] != detail_id],
+            "called_from": [self._raw(p) for p, c in self.see_also if c == detail_id]
+            + [self._raw(by_key[(detail["parent_sheet"], detail["parent_number"])])
+               for _ in [0] if (detail.get("parent_sheet"), detail.get("parent_number")) in by_key],
+            "text_count": len(within),
+            "notes": [self._raw(s) for s in within if self.annotations[s]["role"] in VIEW_NOTE_ROLES],
+        })
+
     async def asset_context(self, asset_id) -> dict | None:
         row = self.assets.get(asset_id)
         if row is None:
@@ -331,7 +363,8 @@ class FakeRepository:
             detail = next((d for d in self.details if d["sheet_number"] == lk["sheet_number"]
                            and d["number"] == lk["number"]), None)
             if detail is not None:
-                details.append({"kind": lk["kind"], "depth": lk["depth"],
+                details.append({"kind": lk["kind"], "depth": lk["depth"], "method": lk["method"],
+                                "rationale": lk["rationale"], "via": lk["via"], "parent": lk["parent"],
                                 "node": node_ref(self._raw(detail["id"]))})
         sources = [s for (s, t, k) in self.links if t == asset_id and k in ("ANNOTATES", "MENTIONS", "APPLIES_TO")]
         sources += [t for (s, t, k) in self.links if s == asset_id and k == "DEFINED_BY"]

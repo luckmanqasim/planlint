@@ -1,10 +1,11 @@
 // How links turn into what the reviewer sees around a selection: the connectors
 // drawn on the current sheet, a piece of text's links grouped by how they read,
-// and the sheet's text grouped by role for the Text tab.
+// an element's drawings as a tree, and the sheet's text grouped by role for the
+// Text tab.
 
 import { isAiLink, linkFamily, linkPhrase, roleLabel, type ConnectionGroup } from "./links";
 import type { Connection } from "./overlay";
-import type { Annotation, AnnotationRole, LinkEdge } from "./types";
+import type { Annotation, AnnotationRole, LinkEdge, NodeRef } from "./types";
 import { formatInches } from "./verdicts";
 
 /** Connectors for the canvas: one per far end that sits on `sheetId` with a box.
@@ -39,6 +40,39 @@ export function phraseGroups(links: LinkEdge[]): ConnectionGroup[] {
   const result = [...groups.values()];
   if (suggested.length > 0) result.push({ key: "ai", title: "Suggested by AI", items: suggested });
   return result;
+}
+
+interface Drawn {
+  depth: number;
+  parent?: string | null;
+  node: NodeRef;
+}
+
+/** An element's drawings depth first: each view its plan's references reach, then
+ * under it the views reached through it (`parent`, a view's key, 'N/SHEET'). A
+ * view whose parent isn't listed stays at the top. */
+export function drawingTree<T extends Drawn>(hops: T[]): { item: T; level: number }[] {
+  const listed = new Set(hops.map((hop) => hop.node.key));
+  const children = new Map<string, T[]>();
+  const roots: T[] = [];
+  for (const hop of hops) {
+    if (hop.parent && hop.parent !== hop.node.key && listed.has(hop.parent)) {
+      children.set(hop.parent, [...(children.get(hop.parent) ?? []), hop]);
+    } else {
+      roots.push(hop);
+    }
+  }
+  const out: { item: T; level: number }[] = [];
+  const placed = new Set<T>();
+  const visit = (hop: T, level: number) => {
+    if (placed.has(hop)) return;
+    placed.add(hop);
+    out.push({ item: hop, level });
+    for (const child of children.get(hop.node.key ?? "") ?? []) visit(child, level + 1);
+  };
+  for (const root of roots) visit(root, 0);
+  for (const hop of hops) visit(hop, 0); // parents that only reach each other: never dropped
+  return out;
 }
 
 // The Text tab's order: what names the spaces and openings, the numbers, the

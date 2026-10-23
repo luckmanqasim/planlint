@@ -20,8 +20,14 @@ def run(text, x, y, size=8.0, block=0, line=0):
                    font_size=size, block=block, line=line)
 
 
+def boxed(text, x0, y0, x1, y1, size=9.42, block=0):
+    return TextRun(text=text, bbox=(x0, y0, x1, y1), font_size=size, block=block, line=0)
+
+
 def ctx(**kw):
-    base = dict(page_width=W, page_height=H, registry={"A1.1": "PLAN", "A8.1": "DETAILS"})
+    base = dict(page_width=W, page_height=H,
+                registry={"A1.1": "PLAN", "A8.1": "DETAILS", "A1.7": "DETAIL PLANS", "A2.5": "INTERIOR ELEVATIONS",
+                          "A4.0": "TYPICAL DETAILS"})
     base.update(kw)
     return RoleContext(**base)
 
@@ -80,6 +86,33 @@ def test_tag_with_its_size_keeps_both_reads():
     # The offline sample labels a door 'D1 36"': it is the tag AND a dimension.
     ann = classify([run('D1 36"', 50, 50)])[0]
     assert (ann.role, ann.key, ann.value, ann.unit) == (R.OPENING_TAG, "D1", 36.0, "in")
+
+
+def test_text_that_points_at_a_view_keeps_which_view():
+    anns = classify(
+        [run("THICK WALL: SEE 3/A4.0", 40, 100, block=1),
+         run("SEE 3/A1.7", 40, 200, block=2),
+         run("PLAN: 3/A1.7, SECTION: 5/A4.0", 40, 300, block=3),
+         run("3/A8.1", 300, 400, block=4),
+         run("SEE 9/Z9.9 AND 1/4\" GAP", 40, 500, block=5)]  # no such sheet; a fraction is not a view
+    )
+    got = {a.text: (a.role, a.callouts) for a in anns}
+    assert got["THICK WALL: SEE 3/A4.0"][1] == ["3/A4.0"]
+    assert got["SEE 3/A1.7"][1] == ["3/A1.7"]
+    assert got["PLAN: 3/A1.7, SECTION: 5/A4.0"][1] == ["3/A1.7", "5/A4.0"]
+    assert got["3/A8.1"] == (R.CALLOUT, ["3/A8.1"])
+    assert got['SEE 9/Z9.9 AND 1/4" GAP'][1] == []
+
+
+def test_numbers_around_an_elevation_marker_each_name_a_view():
+    # A1.7's kitchen marker: the sheet A2.5 in the diamond, views 1, 2 and 3 on three sides.
+    marker = boxed("A2.5", 520.5, 216.3, 539.8, 225.7)
+    anns = classify(
+        [marker, boxed("1", 527, 183, 533, 195, block=1), boxed("3", 498, 214, 504, 227, block=2),
+         boxed("2", 556, 214, 562, 227, block=3)]
+    )
+    callouts = sorted((a.key, a.callouts) for a in anns if a.role is R.CALLOUT)
+    assert callouts == [("1/A2.5", ["1/A2.5"]), ("2/A2.5", ["2/A2.5"]), ("3/A2.5", ["3/A2.5"])]
 
 
 def test_room_number_only_inside_space():
@@ -262,3 +295,12 @@ def test_learned_heading_opens_a_note_section():
     assert roles(classify(runs, conventions=learned)) == {
         "SHEET KEYNOTES": R.NOTE, "1 PROVIDE BLOCKING": R.NOTE,
     }
+
+
+def test_text_inside_a_drawing_view_is_never_title_block_text():
+    # A section's stair note, printed low and right on the sheet — where the title block
+    # quadrant is — but inside the section's own view.
+    section = (40.0, 20.0, 590.0, 700.0)
+    anns = classify([run("PLAN: 3/A1.7", 440, 560, block=1), run("2012", 440, 760, block=2)],
+                    views=(section,))
+    assert roles(anns) == {"PLAN: 3/A1.7": R.OTHER, "2012": R.TITLE_BLOCK}

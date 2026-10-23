@@ -34,7 +34,7 @@ from planlint.ingest.vector_geometry import (
     parse_scale,
     parse_slope_label,
 )
-from planlint.link.citations import parse_citations, parse_sheet_mentions
+from planlint.link.citations import parse_citations, parse_sheet_mentions, parse_view_refs
 from planlint.link.text_layer import TextRun
 from planlint.models import Annotation, AnnotationRole, BBox
 
@@ -85,6 +85,10 @@ _HEADINGS: tuple[tuple[re.Pattern, AnnotationRole], ...] = (
 )
 _STACK_GAP_PT = 14.0  # a callout bubble's number sits this close above its sheet number
 _MAX_LEARNED_TAG = 12  # learned tag formats apply to short text only
+# An elevation marker prints its sheet in the middle and a view number on each side it
+# looks toward — within a few text heights, square to the sheet number.
+_MARKER_REACH = 3.6  # text heights from the sheet number's centre
+_MARKER_SQUARE = 0.35  # how far off its axis a side number may sit, in text heights
 _OCR_CONFIDENCE = 0.8
 
 
@@ -92,7 +96,7 @@ _OCR_CONFIDENCE = 0.8
 class RoleContext:
     """What the classifier knows about the page beyond its text: its size and type,
     its own sheet number and titles, the drawing set's registry, the keys parsed from
-    the set's schedules/specs/keynote legends, the spaces drawn on it, and which runs
+    the set's schedules/specs/keynote legends, the spaces and views drawn on it, and which runs
     the grid detector found to be grid bubbles and which bare figures sit on their
     dimension lines."""
 
@@ -106,6 +110,7 @@ class RoleContext:
     spec_codes: frozenset[str] = frozenset()
     keynote_keys: frozenset[str] = frozenset()
     spaces: tuple[BBox, ...] = ()
+    views: tuple[BBox, ...] = ()  # the numbered drawings on the sheet (`link.views`)
     grid_runs: Mapping[int, str] = field(default_factory=dict)  # run index → grid key
     # run index → inches: bare metric figures bound to their dimension line
     dimension_runs: Mapping[int, float] = field(default_factory=dict)
@@ -160,8 +165,9 @@ def _inside_any(box: BBox, spaces: Sequence[BBox]) -> bool:
 
 
 def _in_title_block(box: BBox, ctx: RoleContext) -> bool:
-    # the same quadrant sheet_type.sheet_number_from_titleblock reads
-    return box[0] >= 0.6 * ctx.page_width and box[1] >= 0.6 * ctx.page_height
+    # the same quadrant sheet_type.sheet_number_from_titleblock reads — less the drawings
+    # themselves: a note low and right in a section is still the section's
+    return box[0] >= 0.6 * ctx.page_width and box[1] >= 0.6 * ctx.page_height and not _inside_any(box, ctx.views)
 
 
 def _heading_role(text: str, extra: Collection[str] = ()) -> AnnotationRole | None:
@@ -313,6 +319,33 @@ def _stacked_callouts(runs: Sequence[TextRun], ctx: RoleContext, exclude: Collec
     return out
 
 
+def _marker_callouts(runs: Sequence[TextRun], ctx: RoleContext, exclude: Collection[int]):
+    """View numbers around an elevation marker — the sheet number in the middle, a
+    number on each side the marker looks toward (an interior elevation marker names up
+    to four views) — as (number run, 'N/SHEET'). A lone number belongs to a stacked
+    bubble, never to this."""
+    out = []
+    for s, sheet_run in enumerate(runs):
+        compact = sheet_run.text.strip().upper().replace(" ", "")
+        if not _SHEET_ONLY.match(compact) or compact not in ctx.registry:
+            continue
+        if compact == (ctx.sheet_number or "").upper() and _in_title_block(sheet_run.bbox, ctx):
+            continue
+        sx, sy = _centre(sheet_run.bbox)
+        height = _height(sheet_run.bbox)
+        sides = []
+        for n, num_run in enumerate(runs):
+            if n in exclude or n == s or not _STACK_NUMBER.match(num_run.text.strip()):
+                continue
+            dx, dy = (a - b for a, b in zip(_centre(num_run.bbox), (sx, sy)))
+            square = min(abs(dx), abs(dy)) <= _MARKER_SQUARE * height
+            if square and 0.5 * height <= max(abs(dx), abs(dy)) <= _MARKER_REACH * height:
+                sides.append(n)
+        if len(sides) >= 2:
+            out += [(n, f"{runs[n].text.strip()}/{compact}") for n in sides]
+    return out
+
+
 def _classify(
     run: TextRun, index: int, ctx: RoleContext
 ) -> tuple[AnnotationRole, str | None, float | None, str | None]:
@@ -431,6 +464,7 @@ def build_annotations(
             unit=unit,
             citations=parse_citations(text),
             refs=[] if role is R.SHEET_NUMBER else parse_sheet_mentions(text, ctx.registry),
+            callouts=[key] if role is R.CALLOUT and key and "/" in key else parse_view_refs(text, ctx.registry),
         )
 
     placed: list[tuple[int, Annotation, int]] = []  # (first run index, annotation, block)
@@ -440,6 +474,9 @@ def build_annotations(
         consumed.update((n, s))
         box = _union([runs[n].bbox, runs[s].bbox])
         placed.append((min(n, s), make(key, box, R.CALLOUT, runs[s], key=key), -1))
+    for n, key in _marker_callouts(runs, ctx, consumed):
+        consumed.add(n)
+        placed.append((n, make(runs[n].text.strip(), runs[n].bbox, R.CALLOUT, runs[n], key=key), -1))
 
     headings = ctx.conventions.note_headings if ctx.conventions is not None else ()
     for section in find_sections(runs, ctx.page_width, exclude=consumed, extra_headings=headings):
@@ -475,6 +512,7 @@ def build_annotations(
                             "bbox": _union([prev.bbox, ann.bbox]),
                             "citations": parse_citations(text),
                             "refs": parse_sheet_mentions(text, ctx.registry),
+                            "callouts": parse_view_refs(text, ctx.registry),
                         }
                     ),
                     block,

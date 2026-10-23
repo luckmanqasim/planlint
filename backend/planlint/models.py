@@ -145,8 +145,9 @@ class Detail(BaseModel):
     sheet_number: str  # the sheet the detail lives on, e.g. 'A1.7'
     number: str  # the detail's own number, e.g. '3'
     title: str = ""
+    scale: str = ""  # as printed under its title ('SCALE: 1-1/2" =1'-0"')
     bbox: BBox  # the detail's region on the target sheet (PDF points)
-    kind: str = "detail"  # section | detail | elevation (from the referencing callout)
+    kind: str = "detail"  # plan | section | elevation | schedule | detail
     measurements: dict[Parameter, float] = Field(default_factory=dict)
     notes: list[str] = Field(default_factory=list)
     # the detail whose region first referenced this one (by sheet+number, the node's key)
@@ -155,14 +156,20 @@ class Detail(BaseModel):
 
 
 class DetailLink(BaseModel):
-    """An asset's hop to a detail it reaches through its callout chain: depth 0 is
-    the detail its own plan callout names, depth 1 one the detail itself cites."""
+    """An asset's hop to a view it reaches: depth 0 is a view a reference on its plan
+    applies to it (a section cutting through it, a callout on it, the outline it sits
+    in), depth 1 a view that view calls out — with how the hop was made and the
+    reference it came from."""
 
     asset_id: str
     sheet_number: str
     number: str
     depth: int = 0
     kind: str = "detail"
+    method: str = "proximity"  # a LinkMethod value
+    rationale: str = ""
+    via: str | None = None  # the annotation the hop came from
+    parent: str | None = None  # the view ('N/SHEET') this one was reached through
 
 
 # ---------------------------------------------------------------- link graph
@@ -220,6 +227,7 @@ class Annotation(BaseModel):
     unit: str | None = None  # 'in' | 'm2' | 'ratio'
     citations: list[str] = Field(default_factory=list)  # code clause ids it cites
     refs: list[str] = Field(default_factory=list)  # sheet numbers it mentions
+    callouts: list[str] = Field(default_factory=list)  # views it points at, 'N/SHEET' ('3/A4.0')
 
 
 DefinitionKind = Literal[

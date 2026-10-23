@@ -61,7 +61,13 @@ compliance: a missed check a human can catch beats a fabricated "pass" a human t
 - Deterministic, reproducible verdicts — each a queryable graph edge with provenance.
 - Openings joined to their door/window **schedule** size by plan callout.
 - Openings grounded in real CAD geometry (snapped wall gaps, validated dimension lines).
-- **Cross-sheet linking** — an asset's callouts (`1/A3.0`) resolve to the detail/section that draws it, and dimensions are harvested back onto the asset.
+- **Cross-sheet linking** — every numbered view in the set is found from its title
+  bar; a callout or note (`1/A3.1`, `SEE 3/A1.7`) lands on that exact view, and the
+  view applies to the elements it is drawn for: a section to everything its cut
+  crosses, an elevation to the openings in the face it shows, an enlarged plan to
+  what its dashed outline encloses, a typical detail to every element its title fits —
+  then on into the finer views those call out. Dimensions are harvested back onto the
+  element.
 - **Every printed word linked** — tags to their schedule rows, notes to the elements
   they govern, dimensions to what they measure, callouts to their details, code
   citations to the clause — each link saying how it was established.
@@ -115,9 +121,12 @@ re-verifying an unchanged codebook re-runs zero extractions.
   it), click any line to see what it is and what it connects to.
 - **Connections** — select a door and see where its width came from (the schedule
   row, the dimension line, the label, the wall gap — and which one the checker used),
-  the notes that govern it, the spaces it joins, the details that draw it, and the
-  code clauses the drawings cite for it. Lines on the plan run from the door to each
-  piece of text, like a drafter's leaders.
+  the notes that govern it, the spaces it joins, the drawings that show it (each with
+  why: the section that cuts it, the elevation it faces, the detail a view calls
+  out), and the code clauses the drawings cite for it. Lines on the plan run from the
+  door to each piece of text, like a drafter's leaders.
+- **Views** — open any section, elevation or detail to see the elements it applies
+  to, the callouts that name it, the views it leads to, and the notes inside it.
 - **Search the whole set** — Ctrl/Cmd+K finds a tag, a room, a note or a clause by
   its words or by what you mean, and jumps straight to it on the right sheet.
 - **Shareable views** — the URL holds the sheet and selection, so a link reopens

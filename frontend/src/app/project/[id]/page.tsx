@@ -2,10 +2,11 @@
 
 // Project workspace: uploads, verification runs, and the two-pane review
 // surface (plan canvas ↔ clause pane). Owns the selection model — an asset or a
-// piece of drawing text, never both — that keeps the panes in sync, and the one
-// jump rule (lib/navigate.ts) every connection row and link follows: open the
-// target's sheet, select it, and bring it into view. The selection is mirrored
-// in the URL (?sheet=&asset=&ann=), so a shared link reopens exactly that view.
+// piece of drawing text, never both, with a drawing view (a section, a detail)
+// opened over either — that keeps the panes in sync, and the one jump rule
+// (lib/navigate.ts) every connection row and link follows: open the target's
+// sheet, select it, and bring it into view. The selection is mirrored in the URL
+// (?sheet=&asset=&ann=&view=), so a shared link reopens exactly that view.
 // Ctrl/Cmd+K opens the command palette over the whole set.
 
 import Link from "next/link";
@@ -19,6 +20,7 @@ import CodePane from "@/components/CodePane";
 import CommandPalette from "@/components/CommandPalette";
 import ConfirmDialog, { type ConfirmRequest } from "@/components/ConfirmDialog";
 import ConnectionsPanel from "@/components/ConnectionsPanel";
+import DetailInspector from "@/components/DetailInspector";
 import ExplanationCard from "@/components/ExplanationCard";
 import PlanViewer from "@/components/PlanViewer";
 import RunProgress from "@/components/RunProgress";
@@ -40,6 +42,7 @@ import type {
   Results,
   Sheet,
   Verdict,
+  ViewContext,
 } from "@/lib/types";
 
 const VERDICT_KEYS = [
@@ -88,6 +91,11 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
   const [contextError, setContextError] = useState<{ assetId: string; message: string } | null>(
     null,
   );
+  // A drawing view opened by a jump; it overlays the asset or text selection, which
+  // shows again once the view is closed.
+  const [viewId, setViewId] = useState<string | null>(null);
+  const [view, setView] = useState<ViewContext | null>(null);
+  const [viewError, setViewError] = useState<{ detailId: string; message: string } | null>(null);
   const [focusClauseId, setFocusClauseId] = useState<string | null>(null);
   const [codebookView, setCodebookView] = useState<CodebookView | null>(null);
   const [dragKind, setDragKind] = useState<"floorplan" | "codebook" | null>(null);
@@ -208,6 +216,25 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
     return () => controller.abort();
   }, [selectedAssetId, results]);
 
+  // The open view's context; re-fetched when results change (a re-run re-links).
+  useEffect(() => {
+    if (!viewId) return;
+    const controller = new AbortController();
+    api
+      .view(viewId, controller.signal)
+      .then((data) => {
+        setView(data);
+        setViewError(null);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setViewError({ detailId: viewId, message: String(e) });
+      });
+    return () => controller.abort();
+  }, [viewId, results]);
+
+  const openView = view && view.detail.id === viewId ? view : null;
+  const openViewError = viewError && viewError.detailId === viewId ? viewError.message : null;
+
   const assetContext = context && context.asset.id === selectedAssetId ? context : null;
   const assetContextError =
     contextError && contextError.assetId === selectedAssetId ? contextError.message : null;
@@ -245,11 +272,12 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       asset: selection && selection.sheetId === sheetId ? selection.assetId : undefined,
       ann:
         textSelection && textSelection.sheetId === sheetId ? textSelection.annotationId : undefined,
+      view: viewId ?? undefined,
     });
     if (query !== window.location.search) {
       window.history.replaceState(null, "", `${window.location.pathname}${query}`);
     }
-  }, [sheetId, selection, textSelection]);
+  }, [sheetId, selection, textSelection, viewId]);
 
   // Reopen a shared link once the project's results are in.
   useEffect(() => {
@@ -272,6 +300,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       setTextSelection({ sheetId: target.id, annotationId: link.ann });
       pendingTextFocusRef.current = link.ann; // its box is known once the text loads
     }
+    if (link.view) setViewId(link.view);
   }, [results, pushToast]);
 
   useEffect(() => {
@@ -315,22 +344,30 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
     setSheetIndex(index);
     setSelection(null); // a selection from another sheet would be invisible
     setTextSelection(null);
+    setViewId(null);
   }
 
   function selectOnCurrentSheet(asset: Asset | null) {
     setSelectedAsset(sheet, asset);
-    if (asset) setTextSelection(null);
+    if (asset) {
+      setTextSelection(null);
+      setViewId(null);
+    }
   }
 
   function selectText(annotation: Annotation | null) {
     setTextSelection(
       annotation ? { sheetId: annotation.sheet_id, annotationId: annotation.id } : null,
     );
-    if (annotation) setSelection(null);
+    if (annotation) {
+      setSelection(null);
+      setViewId(null);
+    }
   }
 
   // A jump keeps the current selection when the target has nothing to select
-  // (a schedule row, a note, a detail), so the panel the reviewer came from stays.
+  // (a schedule row, a sheet), so the panel the reviewer came from stays; a view
+  // opens over it, and closing the view brings it back.
   function navigateTo(node: NodeRef) {
     const jump = planJump(node, sheets);
     if (!jump) {
@@ -347,9 +384,13 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
     if (jump.assetId) {
       setSelection({ sheetId: target.id, assetId: jump.assetId });
       setTextSelection(null);
+      setViewId(null);
     } else if (jump.annotationId) {
       setTextSelection({ sheetId: target.id, annotationId: jump.annotationId });
       setSelection(null);
+      setViewId(null);
+    } else if (node.label === "Detail") {
+      setViewId(node.id);
     }
     focusOn(jump.bbox);
   }
@@ -744,7 +785,15 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
 
         <div className="flex min-h-0 flex-col overflow-hidden bg-surface-1">
           <div className="max-h-[55%] shrink-0 overflow-y-auto">
-            {selectedAnnotation && textSelection ? (
+            {viewId ? (
+              <DetailInspector
+                context={openView}
+                error={openViewError}
+                sheetNumberOf={(id) => sheets.find((s) => s.id === id)?.sheet_number ?? null}
+                onNavigate={navigateTo}
+                onClear={() => setViewId(null)}
+              />
+            ) : selectedAnnotation && textSelection ? (
               <AnnotationInspector
                 annotation={selectedAnnotation}
                 sheetNumber={sheets.find((s) => s.id === textSelection.sheetId)?.sheet_number ?? null}

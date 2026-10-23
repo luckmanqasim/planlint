@@ -13,6 +13,7 @@ import type {
   Results,
   RunEvent,
   SearchHit,
+  ViewContext,
 } from "./types";
 
 export const API_URL =
@@ -64,6 +65,9 @@ export const api = {
     fetch(`${API_URL}/assets/${assetId}/context`, { signal }).then((r) =>
       json<AssetContext>(r),
     ),
+
+  view: (detailId: string, signal?: AbortSignal) =>
+    fetch(`${API_URL}/details/${detailId}`, { signal }).then((r) => json<ViewContext>(r)),
 
   annotation: (annotationId: string, signal?: AbortSignal) =>
     fetch(`${API_URL}/annotations/${annotationId}`, { signal }).then((r) =>

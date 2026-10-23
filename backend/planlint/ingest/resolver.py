@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import pymupdf
@@ -62,6 +63,10 @@ class ChainResult:
     evidence: dict[str, list[MeasurementEvidence]] = field(default_factory=dict)
 
 
+def _name(key: _Key) -> str:
+    return f"{key[1]}/{key[0]}"
+
+
 def _sheet_snapshot(page) -> tuple[list, bytes]:
     """The sync share of reading one sheet — its text labels and a render — bundled
     into one thread hop."""
@@ -78,12 +83,20 @@ async def resolve_reference_chain(
     seeds: list[tuple[PhysicalAsset, str, str, str]],  # (asset, sheet, detail_num, kind)
     harvest_params: dict[AssetType, set[Parameter]],
     *,
+    known: dict[_Key, Detail] | None = None,
+    follows: Callable[[Detail, Detail], bool] | None = None,
     max_details: int = MAX_DETAILS,
     max_depth: int = MAX_DEPTH,
 ) -> ChainResult:
     """Resolve the document's detail graph from `seeds`, then derive each seeded
-    asset's reach, fills and evidence. Nothing is guessed — a value must survive
-    the region harvest's geometry check or `read_region`'s in-region text check."""
+    asset's reach, fills and evidence. Views already found from their title bars
+    (`known`, by (sheet, number)) are used as they are; only the rest are located by
+    vision. A callout from one known view to another is followed only where `follows`
+    says the second draws part of the first (`link.applies.draws_part_of`), so a chain
+    never climbs back to the whole-building drawings every element shares. Nothing is
+    guessed — a value must survive the region harvest's geometry check or
+    `read_region`'s in-region text check."""
+    known = known or {}
     result = ChainResult()
     sheet_cache: dict[str, tuple[list, list]] = {}  # sheet → (vlm details, labels)
 
@@ -113,22 +126,26 @@ async def resolve_reference_chain(
         if sheet not in page_of_number:
             dead.add(key)
             continue
-        vdetails, labels = await sheet_context(sheet)
-        located = next((c for c in vdetails if c.number.strip() == number), None)
-        if located is None:
-            dead.add(key)
-            continue
-        region = tuple(located.box)
-        nodes[key] = Detail(
-            sheet_number=sheet,
-            number=number,
-            title=located.title,
-            bbox=region,
-            kind=kind,
-            notes=region_notes(labels, region),
-            parent_sheet=parent[0] if parent else None,
-            parent_number=parent[1] if parent else None,
-        )
+        if key in known:  # its title bar already placed it — no vision call
+            nodes[key] = known[key]
+            region = nodes[key].bbox
+        else:
+            vdetails, labels = await sheet_context(sheet)
+            located = next((c for c in vdetails if c.number.strip() == number), None)
+            if located is None:
+                dead.add(key)
+                continue
+            region = tuple(located.box)
+            nodes[key] = Detail(
+                sheet_number=sheet,
+                number=number,
+                title=located.title,
+                bbox=region,
+                kind=kind,
+                notes=region_notes(labels, region),
+                parent_sheet=parent[0] if parent else None,
+                parent_number=parent[1] if parent else None,
+            )
         nested = await asyncio.to_thread(
             detect_text_references, doc[page_of_number[sheet]], registry, region
         )
@@ -136,6 +153,8 @@ async def resolve_reference_chain(
         for ref in nested:
             child = (ref.target_sheet_number, ref.detail_num.strip())
             if child == key or child in kids:
+                continue
+            if follows is not None and child in known and not follows(nodes[key], known[child]):
                 continue
             kids.append(child)
             if depth + 1 <= max_depth:
@@ -171,26 +190,28 @@ async def resolve_reference_chain(
         starts.setdefault(asset.id, (asset, []))[1].append(((sheet, number.strip()), kind))
 
     for asset_id, (asset, origins) in starts.items():
-        reach: dict[_Key, tuple[int, str]] = {}  # BFS order = shallowest first
-        walk = deque((key, 0, kind) for key, kind in origins)
+        reach: dict[_Key, tuple[int, str, _Key | None]] = {}  # BFS order = shallowest first
+        walk = deque((key, 0, kind, None) for key, kind in origins)
         while walk:
-            key, depth, kind = walk.popleft()
+            key, depth, kind, came_from = walk.popleft()
             if key not in nodes or key in reach or depth > max_depth:
                 continue
-            reach[key] = (depth, kind)
+            reach[key] = (depth, kind, came_from)
             for child in children.get(key, ()):
                 if child in nodes:
-                    walk.append((child, depth + 1, nodes[child].kind))
+                    walk.append((child, depth + 1, nodes[child].kind, key))
 
         want = harvest_params.get(asset.type, set())
         fills: dict[Parameter, float] = {}
         evidence: list[MeasurementEvidence] = []
-        for key, (depth, kind) in reach.items():
+        for key, (depth, kind, came_from) in reach.items():
             detail = nodes[key]
             result.links.append(
                 DetailLink(
-                    asset_id=asset_id, sheet_number=key[0], number=key[1],
-                    depth=depth, kind=kind,
+                    asset_id=asset_id, sheet_number=key[0], number=key[1], depth=depth, kind=kind,
+                    rationale=f"{_name(came_from)} calls out {_name(key)}" if came_from
+                    else f"a reference beside it names {_name(key)}",
+                    parent=_name(came_from) if came_from else None,
                 )
             )
             if not want:

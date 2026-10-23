@@ -104,8 +104,11 @@ async def test_detail_links_and_harvests_door(tmp_path, fake_repo, monkeypatch):
     assert dt["measurements"] == {"clear_width": 30.0}
     door = next(a for a in fake_repo.assets.values() if a["type"] == "door")
     # the detail node is document-level; the asset→detail hop lives on the link
+    callout = next(a for a in fake_repo.annotations.values() if a["text"] == "3/A1.7")
     assert fake_repo.detail_links == [
-        {"asset_id": door["id"], "sheet_number": "A1.7", "number": "3", "depth": 0, "kind": "detail"}
+        {"asset_id": door["id"], "sheet_number": "A1.7", "number": "3", "depth": 0, "kind": "detail",
+         "method": "containment", "rationale": "callout 3/A1.7 is drawn on it", "via": callout["id"],
+         "parent": None}
     ]
     assert door["measurements"] == {"clear_width": 30.0}
     assert door["source"] == "detail-referenced"

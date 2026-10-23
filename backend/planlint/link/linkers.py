@@ -30,6 +30,7 @@ from planlint.models import (
     AssetType,
     BBox,
     Definition,
+    Detail,
     Link,
     LinkKind as K,
     LinkMethod as M,
@@ -74,12 +75,14 @@ def _label_of(node) -> str:
         return "Annotation"
     if isinstance(node, PhysicalAsset):
         return "PhysicalAsset"
+    if isinstance(node, Detail):
+        return "Detail"
     return "Definition"
 
 
 def link(source, target, kind: K, method: M, rationale: str = "",
          confidence: float | None = None) -> Link:
-    """A link between two in-memory nodes (Annotation / PhysicalAsset / Definition)."""
+    """A link between two in-memory nodes (Annotation / PhysicalAsset / Definition / Detail)."""
     return Link(
         source_id=source.id, source_label=_label_of(source),
         target_id=target.id, target_label=_label_of(target),
@@ -302,13 +305,25 @@ def link_leaders(
     return links
 
 
+def view_keys(ann: Annotation) -> list[str]:
+    """The views an annotation points at ('3/A4.0') — a callout's own key when it
+    predates the parsed list."""
+    if ann.callouts:
+        return list(ann.callouts)
+    return [ann.key] if ann.role is R.CALLOUT and ann.key and "/" in ann.key else []
+
+
 def link_references(
     annotations: Sequence[Annotation],
     assets: Sequence[PhysicalAsset],
     sheet_ids_by_number: Mapping[str, str],
+    views_by_key: Mapping[str, str] | None = None,
 ) -> list[Link]:
-    """Callouts → the sheet they point to (only a sheet in this set, never their own
-    page) and the element they're drawn on; sheet mentions in notes → that sheet."""
+    """Callouts and notes → the view they name ('3/A4.0' → view 3 on A4.0, on any sheet,
+    this one included), or the sheet they name when that view isn't known; a callout
+    also annotates the element it's drawn on. Other sheet mentions → that sheet (only a
+    sheet in this set, never the text's own page)."""
+    views = views_by_key or {}
     page = _Assets(assets)
     links: list[Link] = []
 
@@ -321,19 +336,29 @@ def link_references(
                     confidence=CONFIDENCE[M.REGISTRY], rationale=rationale)
 
     for ann in annotations:
-        if ann.role is R.CALLOUT and ann.key and "/" in ann.key:
-            sheet_link = to_sheet(ann, ann.key.split("/", 1)[1], f"callout {ann.key}")
-            if sheet_link is None:
-                continue
-            links.append(sheet_link)
+        keys = view_keys(ann)
+        word = "callout" if ann.role is R.CALLOUT else "points at"
+        named: set[str] = set()  # sheets reached through a view or a view key
+        for key in keys:
+            sheet_number = key.split("/", 1)[1]
+            if key in views:
+                links.append(Link(source_id=ann.id, source_label="Annotation", target_id=views[key],
+                                  target_label="Detail", kind=K.REFERS_TO, method=M.REGISTRY,
+                                  confidence=CONFIDENCE[M.REGISTRY], rationale=f"{word} {key}"))
+                named.add(sheet_number)
+            elif (sheet_link := to_sheet(ann, sheet_number, f"{word} {key}")) is not None:
+                links.append(sheet_link)
+                named.add(sheet_number)
+        if ann.role is R.CALLOUT and named:
             target = page.marker_target(ann.bbox)
             if target is not None:
                 links.append(link(ann, target, K.ANNOTATES, M.PROXIMITY, f"callout {ann.key} on it"))
-        else:
-            for sheet_number in ann.refs:
-                mention = to_sheet(ann, sheet_number, f"mentions {sheet_number}")
-                if mention is not None:
-                    links.append(mention)
+        for sheet_number in ann.refs:
+            if sheet_number in named:
+                continue
+            mention = to_sheet(ann, sheet_number, f"mentions {sheet_number}")
+            if mention is not None:
+                links.append(mention)
     return dedupe_links(links)
 
 
@@ -403,15 +428,31 @@ def link_topology(assets: Sequence[PhysicalAsset]) -> list[Link]:
 
 
 def link_details(annotations: Sequence[Annotation], details_by_key: Mapping[str, str]) -> list[Link]:
-    """Callouts → the specific detail they name, once the resolver localized it
-    (`details_by_key` maps 'N/SHEET' to the Detail id)."""
+    """References → the specific view they name, for views found after the page was
+    linked (the resolver's vision-located ones); `details_by_key` maps 'N/SHEET' to the
+    Detail id."""
     return [
-        Link(source_id=ann.id, source_label="Annotation", target_id=details_by_key[ann.key],
+        Link(source_id=ann.id, source_label="Annotation", target_id=details_by_key[key],
              target_label="Detail", kind=K.REFERS_TO, method=M.REGISTRY,
-             confidence=CONFIDENCE[M.REGISTRY], rationale=f"callout {ann.key}")
+             confidence=CONFIDENCE[M.REGISTRY],
+             rationale=f"{'callout' if ann.role is R.CALLOUT else 'points at'} {key}")
         for ann in annotations
-        if ann.role is R.CALLOUT and ann.key in details_by_key
+        for key in view_keys(ann)
+        if key in details_by_key
     ]
+
+
+def link_within(annotations: Sequence[Annotation], views: Sequence[Detail]) -> list[Link]:
+    """Everything printed inside a view → that view (its notes, dimensions, tags, its
+    own title bar): the smallest view holding the text's centre, when views nest."""
+    links: list[Link] = []
+    for ann in annotations:
+        cx, cy = _centre(ann.bbox)
+        holding = [v for v in views if v.bbox[0] <= cx <= v.bbox[2] and v.bbox[1] <= cy <= v.bbox[3]]
+        if holding:
+            view = min(holding, key=lambda v: (v.bbox[2] - v.bbox[0]) * (v.bbox[3] - v.bbox[1]))
+            links.append(link(ann, view, K.WITHIN, M.CONTAINMENT, f"printed in view {view.number}/{view.sheet_number}"))
+    return links
 
 
 def dedupe_links(links: Iterable[Link]) -> list[Link]:

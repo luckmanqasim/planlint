@@ -53,6 +53,23 @@ def parse_citations(text: str) -> list[str]:
     return out
 
 
+# A view reference: the view's number over (or before) its sheet — '3/A4.0', '5 / A-301'.
+_VIEW_REF = re.compile(
+    r"(?<![\d/.])(\d{1,3})\s*/\s*([A-Z]{1,2}\d{1,2}\.\d{1,2}|[A-Z]{1,2}-\d{2,3})(?![\w.])"
+)
+
+
+def parse_view_refs(text: str, registry: Mapping[str, str]) -> list[str]:
+    """The views `text` points at ("SEE 3/A1.7", "PLAN: 3/A1.7, SECTION: 5/A4.0"), as
+    'N/SHEET' keys, for sheets that exist in this drawing set."""
+    out: list[str] = []
+    for match in _VIEW_REF.finditer(text.upper()):
+        key = f"{match.group(1)}/{match.group(2)}"
+        if match.group(2) in registry and key not in out:
+            out.append(key)
+    return out
+
+
 def parse_sheet_mentions(text: str, registry: Mapping[str, str]) -> list[str]:
     """Sheet numbers `text` mentions ("SEE A5.1") that exist in this drawing set."""
     out: list[str] = []

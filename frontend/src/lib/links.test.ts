@@ -72,6 +72,16 @@ describe("groupConnections", () => {
   it("omits empty groups", () => {
     expect(groupConnections([])).toEqual([]);
   });
+  it("leaves a callout's binding to the views list, keeping a note that applies", () => {
+    const callout = edge("APPLIES_TO", "in", "geometry", "bubble");
+    callout.node.role = "callout";
+    const note = edge("APPLIES_TO", "in", "containment", "see-note");
+    note.node.role = "note";
+    const groups = groupConnections([callout, note]);
+    expect(groups.map((g) => [g.key, g.items.map((e) => e.node.id)])).toEqual([
+      ["governed", ["see-note-containment"]],
+    ]);
+  });
 });
 
 describe("evidenceByParameter", () => {
@@ -104,6 +114,9 @@ describe("nodeKindLabel", () => {
     expect(nodeKindLabel({ ...base, label: "Definition", kind: "door", subtitle: "door" })).toBe("Door schedule");
     expect(nodeKindLabel({ ...base, label: "Definition", kind: null, subtitle: "definition" })).toBe("Spec");
     expect(nodeKindLabel({ ...base, label: "Detail", subtitle: "detail" })).toBe("Detail");
+    expect(nodeKindLabel({ ...base, label: "Detail", kind: "section", subtitle: "section" })).toBe("Section");
+    expect(nodeKindLabel({ ...base, label: "Detail", kind: "elevation", subtitle: "elevation" })).toBe("Elevation");
+    expect(nodeKindLabel({ ...base, label: "Detail", kind: "plan", subtitle: "plan" })).toBe("Plan");
     expect(nodeKindLabel({ ...base, label: "Sheet", subtitle: "sheet" })).toBe("Sheet");
     expect(nodeKindLabel({ ...base, label: "Regulation", subtitle: "clause" })).toBe("Code clause");
   });

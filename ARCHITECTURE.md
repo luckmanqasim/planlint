@@ -181,8 +181,12 @@ retry, never a corrupt graph.
   what spatial ingestion produces and what the checker consumes.
 - **`SheetReference`** — a grounded plan callout: `kind` (section/detail/elevation),
   `detail_num`, `target_sheet_number`, `bbox`, `source_asset_id`, `confidence`.
-- **`Detail`** — a specific numbered detail on a sheet: `sheet_number`, `number`,
-  `title`, `bbox`, `kind`, `measurements`, `notes`, `source_asset_id`.
+- **`Detail`** — one numbered view on a sheet (a plan, section, elevation, schedule
+  or detail): `sheet_number`, `number`, `title`, `scale`, `bbox` (the area it
+  occupies), `kind`, `measurements`, `notes`.
+- **`DetailLink`** — an element's hop to a view: `depth` (0 = a reference on its own
+  plan applies it), `kind`, `method`, `rationale`, `via` (the reference it came from)
+  and `parent` (the view it was reached through).
 - **`Spec`** — a fixture/finish/material spec: `code`, `category`, `description`.
 - **`RegulationClause`** — `clause_id` ("404.2.3"), `title`, `hierarchy_path`
   ("Chapter 4 › 404 Doors › 404.2 Manual Doors"), `text`, `page`, `bbox`,
@@ -259,6 +263,7 @@ data dir.
 | `GET /sheets/{id}/annotations` | the sheet's text layer, each annotation with its links in and out |
 | `GET /assets/{id}/context` | an asset's evidence (resolved to source nodes), links, detail chain, sheet references, cited clauses, and the parameters whose strong sources disagree |
 | `GET /annotations/{id}` | one annotation with its resolved links |
+| `GET /details/{id}` | one drawing view: the elements it applies to (each hop's depth, method, reason and source), the references that name it, the views it calls out and is called out from, and the notes printed inside it |
 | `GET /projects/{id}/search?q=&limit=` | hybrid keyword + semantic search over assets, text, definitions, sheets and clauses (`q` ≤ 500 characters; the full-text side reads its first 32 distinct words) |
 | `POST /assets/{id}/explain?refresh=` | why an asset got its verdicts, every point cited (node refs); cached per verification run |
 | `POST /projects/{id}/ask` | a question about the set (≤ 500 chars), answered sentence by sentence, each with its citations (node refs) |
@@ -288,7 +293,8 @@ else in the codebase talks to Neo4j.
 (:Regulation)-[:DEFINES]->(:Constraint)                                // cached extraction
 (:PhysicalAsset)-[:COMPLIES_WITH|VIOLATES|NEEDS_REVIEW {run_id, measured, required, reason}]->(:Regulation)
 (:PhysicalAsset)-[:REFERENCES {kind, detail_num}]->(:Sheet)            // plan callout → target sheet
-(:Sheet)-[:HAS_DETAIL]->(:Detail)<-[:DETAILED_BY]-(:PhysicalAsset)     // the specific referenced detail
+(:Sheet)-[:HAS_DETAIL]->(:Detail)<-[:DETAILED_BY {kind, depth, method, rationale, via, parent}]-(:PhysicalAsset)
+(:Detail)-[:SEE_ALSO]->(:Detail)                                       // a view → the views it calls out
 (:Document)-[:HAS_SPEC]->(:Spec)<-[:SPECIFIED_BY]-(:PhysicalAsset)     // fixture/finish specs
 (:Sheet)-[:HAS_ANNOTATION]->(:Annotation)                              // every printed text line
 (:Document)-[:HAS_DEFINITION]->(:Definition)                           // schedule rows, keynotes, notes
@@ -313,9 +319,11 @@ and clause ids across five labels.
 - Sheets/assets: `create_sheet` (stores `sheet_number`/`title`), `set_sheet_scale`,
   `get_sheet`, `upsert_assets`, `update_asset_measurements` (detail-harvest enrich),
   `get_assets`.
-- Cross-sheet: `save_references` (asset→sheet), `save_details` (asset→detail),
-  `save_specs` (asset→fixture/finish spec). `results_payload` returns all three per
-  asset alongside verdicts. `Detail`/`Spec` are in `init_schema` + delete cascades.
+- Cross-sheet: `save_references` (asset→sheet), `save_details` (every view, each
+  element's hops into them, and the `SEE_ALSO` calls between views), `save_specs`
+  (asset→fixture/finish spec). `results_payload` returns all three per asset
+  alongside verdicts; `detail_context` reads one view with everything around it.
+  `Detail`/`Spec` are in `init_schema` + delete cascades.
 - Clauses: `upsert_clauses` (writes the tree + embeddings), `get_clauses`,
   `vector_search` (native vector index over clause embeddings), `ancestors`
   (walk `PARENT_OF` up).
@@ -475,8 +483,20 @@ Read the set as a connected whole rather than one page in isolation:
 - `ingest/references.py` — `ground_reference` accepts a plan callout (`1/A3.0`) only
   when its target is corroborated by the text layer and/or the sheet registry;
   `nearest_asset` binds it to the plan asset it sits on.
-- `ingest/details.py` — `detect_details` (VLM, mirrors `elevation.py`) boxes each
-  numbered detail on a referenced sheet; its number is grounded against the callout.
+- `link/views.py` — `views_on_page` finds every numbered view on a sheet from its
+  title bar (the number in its bubble, the title beside it, the rule under it, the
+  scale below), deterministically: the view occupies the area above its bar, up to
+  the bar above it in the same column or the drawing frame. Every view becomes a
+  `Detail` node before any page is linked, so references land on the exact view.
+- `ingest/details.py` — `detect_details` (VLM, mirrors `elevation.py`) boxes a
+  numbered detail on a referenced sheet whose views carry no title bar; its number is
+  grounded against the callout.
+- `ingest/resolver.py` — `resolve_reference_chain` follows each element's references
+  into views and the views those call out (title-bar views used as found, the rest
+  located by vision), harvesting grounded dimensions; between known views it follows
+  only finer parts (`link.applies.draws_part_of`). Seeds are the references that
+  point at one element — never a section, elevation, outline or typical binding, and
+  never an AI placement.
 - `ingest/harvest.py` — `harvest_measurements` reads dimensions **scoped to a
   detail's region** (via the dimension grid), so a multi-detail sheet isn't
   ambiguous; the value is attributed to the referring asset (`detail-referenced`
@@ -513,11 +533,11 @@ verdict:
 | `MEASURES` | Annotation → PhysicalAsset | a dimension/area/slope that grounds one of its measurements |
 | `KEYED_TO` | Annotation → Definition | a tag → the schedule row, keynote or spec it keys |
 | `DEFINED_BY` | PhysicalAsset → Definition | the element's own definition, via its tag |
-| `APPLIES_TO` | Definition → PhysicalAsset | a general note or keynote → the elements it governs |
-| `REFERS_TO` | Annotation → Sheet / Detail | a callout or sheet mention → its target |
+| `APPLIES_TO` | Definition / Annotation → PhysicalAsset | a general note or keynote → the elements it governs; a reference → the elements its view applies to |
+| `REFERS_TO` | Annotation → Sheet / Detail | a callout or note → the exact view it names ('3/A4.0', on any sheet including its own), else the sheet |
 | `CITES` | Annotation / Definition → Regulation | a clause id printed in the text (exact match) |
 | `CONNECTS` | PhysicalAsset → PhysicalAsset | an opening → a space it opens into |
-| `WITHIN` | PhysicalAsset → PhysicalAsset | an element → the space that contains it |
+| `WITHIN` | PhysicalAsset → PhysicalAsset, Annotation → Detail | an element → the space that contains it; text → the view it is printed in |
 | `MENTIONS` | Annotation → PhysicalAsset / Definition | text that names an element or definition outright |
 
 Both `LinkKind` and the node labels a link may join are closed sets, so they are the
@@ -551,11 +571,45 @@ Per page, during spatial ingestion (`DocumentLinks.add_page` receives a
    spaces an opening joins and which space holds an element (`link_topology`).
 
 Per document, once every node exists (`DocumentLinks.finish` / `persist`): general
-notes apply to every element of their scope across all sheets; callouts link to the
-details the cross-sheet resolver localized (`add_details`); the AI linker reads what
-the rules left unlinked (`ai_link`); prose annotations and definitions are embedded
-for search; everything is persisted and deduplicated (`dedupe_links` keeps the most
+notes apply to every element of their scope across all sheets; references link to the
+views the cross-sheet resolver located by vision (`add_details`); the AI linker reads
+what the rules left unlinked (`ai_link`); every element's reach into the set's views
+is walked (`view_hops`, below); prose annotations and definitions are embedded for
+search; everything is persisted and deduplicated (`dedupe_links` keeps the most
 confident link per source, target and kind).
+
+### Views: from a reference to the part (`link/views.py`, `link/applies.py`)
+
+A callout names *which* view; where it is drawn says *what for*. Each plan page binds
+its references to the elements they mark (`bind_page`, run by `add_page`):
+- a **section** is its bubble drawn at both ends of the cut line → every element the
+  line crosses ("section 1/A3.1 cuts through it");
+- an **exterior elevation**'s marker faces one side of the building → the openings in
+  that face (in a wall parallel to it, in the building's outer band on that side,
+  with no room beyond them) and what stands between the face and the marker; an
+  **interior elevation**'s marker → the room it stands in;
+- a bubble on a **dashed outline** → what the outline encloses (`dashed_outlines`
+  rebuilds outlines from the separate short strokes CAD exports draw a dashed line
+  with, pruning lines with a loose end);
+- any other reference — a lone bubble, a "SEE 3/A1.7" note → the element its leader
+  ends on or its text names, else the one it is written in, else the nearest.
+
+Each binding becomes an `APPLIES_TO` link from the reference to the element, and a
+bubble placed by its geometry loses its "beside it" link (and seeds no harvest). A
+view no reference names is a **typical detail** (`typical_hops`): it applies to every
+element its title fits — "WINDOW DETAIL @ HEAD & SILL" to every window, "EXTERIOR
+DOOR DETAIL" to every door in a face of the building — like a general note's scope.
+References the rules could not place are bound where the AI linker put them, as
+context only. `follow_views` then walks into the views each reached view calls out
+(`view_calls`: the references printed inside it): only finer, partial views (a finer
+scale, or the same scale on a sheet of several views — never back up to a coarser
+drawing or across to a sheet-filling one), at most three hops. From a view many
+elements share (a section, an elevation, an outline, a typical detail) a called-out
+view reaches an element only when its title names it (`title_namer`: its kind's
+words or its room's whole name; EXTERIOR/INTERIOR by the building face; a named kind
+of space must be beside it on a shared edge), and not when another element's own
+reference already claims it, unless it is typical. Every hop is saved as
+`DETAILED_BY {depth, method, rationale, via, parent}`.
 
 ### Method → confidence
 
@@ -563,8 +617,8 @@ confident link per source, target and kind).
 |---|---|---|
 | `key-match`, `dimension-line` | 0.95 | the same mark/key printed in both places; a dimension bound to its line |
 | `containment`, `leader`, `registry` | 0.90 | printed inside the element; a drawn leader; the sheet index |
-| `geometry` | 0.85 | plan topology (wall gaps, containment of elements in spaces) |
-| `proximity`, `scope` | 0.80 | printed beside it; a general note's stated scope |
+| `geometry` | 0.85 | plan topology (wall gaps, containment of elements in spaces); a view's cut, face or outline |
+| `proximity`, `scope` | 0.80 | printed beside it; a general note's stated scope, a typical detail's title |
 | `ai` | 0.70 | proposed by the text model and accepted by the validator |
 | mentions | 0.70 | text that names an element outright |
 
@@ -887,6 +941,9 @@ reconciled on failure; effect cleanup mandatory.
   `LinkRow.tsx` renders one link (and grouped lists of them).
 - `AnnotationInspector.tsx` — the selected text: its role, what it reads as, how it
   was read, and everything it links to; cited clauses no codebook answers are listed.
+- `DetailInspector.tsx` — a drawing view opened by a jump, over the selection it came
+  from: the elements it applies to and why, the references that name it, the views
+  it calls out and is called out from, and the notes printed inside it.
 - `SheetTextIndex.tsx` — the Text tab: the sheet's text grouped by role, filterable,
   windowed (`@tanstack/react-virtual`: only the rows in view render); a line selected
   elsewhere scrolls into view, and a failed load offers "Try again" (`lib/textTab.ts`).
@@ -920,7 +977,8 @@ reconciled on failure; effect cleanup mandatory.
   families (theme tokens `--color-link`, `--color-measure`, accent, ink-dim), the
   Connections grouping, evidence grouping.
 - `connections.ts` — connectors for the current sheet, text links grouped by phrase,
-  text grouped by role, parsed values formatted in their unit.
+  an element's drawings as a tree (`drawingTree`), text grouped by role, parsed
+  values formatted in their unit.
 - `navigate.ts` — `planJump`: where a jump to any node lands (sheet, selection,
   focus box, or the clause pane).
 - `overlay.ts` — text-layer filtering, hit-testing, connector endpoints, jump zoom.
