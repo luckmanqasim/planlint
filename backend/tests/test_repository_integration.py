@@ -214,6 +214,50 @@ async def test_detail_links_carry_depth_and_chain(repo, project_id):
     assert [r["n"] for r in chain] == ["2"]
 
 
+async def test_a_view_shows_what_it_applies_to_and_what_it_holds(repo, project_id):
+    from planlint.models import Annotation, AnnotationRole, Link, LinkKind, LinkMethod
+
+    seeded = await seed_project(repo, project_id)
+    sheet_id = await _plan_sheet(repo, seeded["doc_plan"], "A3.1")
+    section = Detail(sheet_number="A3.1", number="1", title="TRANSVERSE SECTION", kind="section",
+                     scale='SCALE: 1/4" =1\'-0"', bbox=(0, 0, 500, 500))
+    eave = Detail(sheet_number="A3.1", number="4", title="ROOF EAVE SECTION", kind="section", bbox=(510, 0, 900, 500))
+    bubble = Annotation(sheet_id=sheet_id, page_number=0, text="1/A3.1", bbox=(600, 600, 620, 620),
+                        role=AnnotationRole.CALLOUT, key="1/A3.1", callouts=["1/A3.1"])
+    note = Annotation(sheet_id=sheet_id, page_number=0, text="2X10 RAFTERS", bbox=(100, 100, 200, 110),
+                      role=AnnotationRole.NOTE)
+    await repo.save_annotations(sheet_id, [bubble, note], None)
+    aid = seeded["asset"].id
+    await repo.save_details(
+        seeded["doc_plan"], [section, eave],
+        [DetailLink(asset_id=aid, sheet_number="A3.1", number="1", kind="section", method="geometry",
+                    rationale="section 1/A3.1 cuts through it", via=bubble.id)],
+        [(section, eave)],
+    )
+    await repo.save_links([
+        Link(source_id=bubble.id, source_label="Annotation", target_id=section.id, target_label="Detail",
+             kind=LinkKind.REFERS_TO, method=LinkMethod.REGISTRY, confidence=0.9, rationale="callout 1/A3.1"),
+        Link(source_id=note.id, source_label="Annotation", target_id=section.id, target_label="Detail",
+             kind=LinkKind.WITHIN, method=LinkMethod.CONTAINMENT, confidence=0.9, rationale="printed in view 1/A3.1"),
+    ])
+
+    view = await repo.detail_context(section.id)
+    assert (view["detail"]["title"], view["detail"]["scale"], view["detail"]["sheet_id"]) == (
+        "TRANSVERSE SECTION", 'SCALE: 1/4" =1\'-0"', sheet_id)
+    assert [(e["node"]["id"], e["method"], e["rationale"], e["via"]) for e in view["elements"]] == [
+        (aid, "geometry", "section 1/A3.1 cuts through it", bubble.id)]
+    assert [r["node"]["id"] for r in view["references"]] == [bubble.id]
+    assert [n["id"] for n in view["calls"]] == [eave.id]
+    assert ([n["id"] for n in view["notes"]], view["text_count"]) == ([note.id], 1)
+    assert (await repo.detail_context(eave.id))["called_from"][0]["subtitle"] == "section"
+    assert await repo.detail_context("detail-nope") is None
+    hop = (await repo.asset_context(aid))["details"][0]
+    assert (hop["method"], hop["rationale"], hop["via"], hop["parent"]) == (
+        "geometry", "section 1/A3.1 cuts through it", bubble.id, None)
+    shown = (await repo.results_payload(project_id))["sheets"][0]["assets"][0]["details"][0]
+    assert (shown["method"], shown["rationale"]) == ("geometry", "section 1/A3.1 cuts through it")
+
+
 async def test_manual_scale_reingest_leaves_no_orphans(repo, project_id):
     seeded = await seed_project(repo, project_id)
     await _plan_sheet(repo, seeded["doc_plan"], "A8.1")

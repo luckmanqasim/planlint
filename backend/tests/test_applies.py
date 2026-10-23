@@ -107,6 +107,7 @@ def test_a_view_passes_on_the_finer_views_it_calls_out():
         ("living", "1/A3.1", 0), ("living", "4/A4.2", 1),  # a finer detail of the section
         ("kitchen", "1/A1.7", 0), ("kitchen", "1/A2.5", 1),  # the kitchen's wall, same scale, a partial view
     }  # never the whole-building section, never back up to the coarser view
+    assert {(h.key, h.parent) for h in hops if h.depth == 1} == {("4/A4.2", "1/A3.1"), ("1/A2.5", "1/A1.7")}
 
 
 def test_dashed_outlines_are_rebuilt_from_their_dashes():
@@ -159,6 +160,7 @@ def test_a_view_shared_by_many_elements_passes_on_only_the_views_titled_for_each
     }
     head = next(h for h in hops if h.key == "3/A4.3")
     assert head.rationale == "1/A3.2 → 2/A4.1 → 3/A4.3, titled 'EXTERIOR DOOR HEAD & SILL'"
+    assert head.parent == "1/A3.2"  # hangs under the view the door reaches, not the porch roof it passed
 
 
 def test_a_title_names_an_element_by_its_kind_or_its_whole_name():

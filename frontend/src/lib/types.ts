@@ -38,6 +38,9 @@ export interface DetailRef {
   measurements: Record<string, number>;
   notes: string[];
   depth: number;
+  method?: LinkMethod | null;
+  rationale?: string;
+  parent?: string | null;
   target_sheet_id: string | null;
 }
 
@@ -144,10 +147,44 @@ export interface AssetContext {
   };
   evidence: Evidence[];
   links: LinkEdge[];
-  details: { kind: string; depth: number; node: NodeRef }[];
+  details: (ViewHop & { kind: string })[];
   references: { kind: string; detail_num: string; confidence: number; node: NodeRef }[];
   citations: { via: string; node: NodeRef }[];
   disagreements: string[];
+}
+
+/** An element reaching a view: `depth` hops from its plan, how (`method`, and the
+ * reason in words) and the reference it came from. */
+export interface ViewHop {
+  depth: number;
+  method: LinkMethod | null;
+  rationale: string;
+  via: string | null;
+  /** The view ('N/SHEET') this one was reached through; null for the plan's own references. */
+  parent?: string | null;
+  node: NodeRef;
+}
+
+/** One drawing view (a section, an elevation, a detail…) and everything around it. */
+export interface ViewContext {
+  detail: {
+    id: string;
+    number: string;
+    sheet_number: string;
+    title: string;
+    scale: string | null;
+    kind: string;
+    bbox: number[];
+    measurements: Record<string, number>;
+    sheet_id: string;
+    document_id: string | null;
+  };
+  elements: ViewHop[];
+  references: { rationale: string | null; node: NodeRef }[];
+  calls: NodeRef[];
+  called_from: NodeRef[];
+  text_count: number;
+  notes: NodeRef[];
 }
 
 export interface AnnotationContext {

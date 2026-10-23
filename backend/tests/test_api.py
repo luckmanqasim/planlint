@@ -367,6 +367,53 @@ async def test_annotation_endpoint(client):
     assert (await http.get("/annotations/ann-nope")).status_code == 404
 
 
+async def test_view_endpoint_shows_what_a_view_holds_and_what_it_applies_to(client):
+    from planlint.models import Annotation, AnnotationRole, Detail, DetailLink, Link, LinkKind, LinkMethod
+
+    http, app = client
+    graph = await _linked_project(app)
+    repo = app.state.repo
+    await repo.create_sheet("sheet-31", "doc-plan", 1, 1224, 792, None, None, sheet_number="A3.1")
+    await repo.create_sheet("sheet-42", "doc-plan", 2, 1224, 792, None, None, sheet_number="A4.2")
+    section = Detail(sheet_number="A3.1", number="1", title="TRANSVERSE SECTION", scale='SCALE: 1/4" =1\'-0"',
+                     kind="section", bbox=(40, 20, 1100, 700))
+    eave = Detail(sheet_number="A4.2", number="4", title="ROOF EAVE SECTION", kind="section", bbox=(40, 20, 500, 400))
+    bubble = Annotation(sheet_id="sheet-1", page_number=0, text="1/A3.1", bbox=(300, 40, 320, 60),
+                        role=AnnotationRole.CALLOUT, key="1/A3.1", callouts=["1/A3.1"])
+    inside = Annotation(sheet_id="sheet-31", page_number=1, text="2X10 RAFTERS @ 16\" O.C.", bbox=(400, 100, 520, 109),
+                        role=AnnotationRole.NOTE)
+    pitch = Annotation(sheet_id="sheet-31", page_number=1, text="12", bbox=(300, 90, 306, 98),
+                       role=AnnotationRole.OTHER)  # a roof-pitch figure: counted, not listed as a note
+    await repo.save_annotations("sheet-1", [bubble], None)
+    await repo.save_annotations("sheet-31", [inside, pitch], None)
+    hop = DetailLink(asset_id=graph["door"].id, sheet_number="A3.1", number="1", kind="section", method="geometry",
+                     rationale="section 1/A3.1 cuts through it", via=bubble.id)
+    await repo.save_details("doc-plan", [section, eave], [hop], [(section, eave)])
+    await repo.save_links([
+        Link(source_id=bubble.id, source_label="Annotation", target_id=section.id, target_label="Detail",
+             kind=LinkKind.REFERS_TO, method=LinkMethod.REGISTRY, confidence=0.9, rationale="callout 1/A3.1"),
+        Link(source_id=inside.id, source_label="Annotation", target_id=section.id, target_label="Detail",
+             kind=LinkKind.WITHIN, method=LinkMethod.CONTAINMENT, confidence=0.9, rationale="printed in view 1/A3.1"),
+        Link(source_id=pitch.id, source_label="Annotation", target_id=section.id, target_label="Detail",
+             kind=LinkKind.WITHIN, method=LinkMethod.CONTAINMENT, confidence=0.9, rationale="printed in view 1/A3.1"),
+    ])
+
+    response = await http.get(f"/details/{section.id}")
+    assert response.status_code == 200
+    body = response.json()
+    assert {k: body["detail"][k] for k in ("number", "sheet_number", "title", "kind", "sheet_id")} == {
+        "number": "1", "sheet_number": "A3.1", "title": "TRANSVERSE SECTION", "kind": "section",
+        "sheet_id": "sheet-31"}
+    assert [(e["node"]["id"], e["depth"], e["method"], e["rationale"], e["via"]) for e in body["elements"]] == [
+        (graph["door"].id, 0, "geometry", "section 1/A3.1 cuts through it", bubble.id)]
+    assert [(r["node"]["id"], r["rationale"]) for r in body["references"]] == [(bubble.id, "callout 1/A3.1")]
+    assert [(n["id"], n["key"]) for n in body["calls"]] == [(eave.id, "4/A4.2")] and body["called_from"] == []
+    assert ([n["id"] for n in body["notes"]], body["text_count"]) == ([inside.id], 2)
+    assert body["references"][0]["node"]["subtitle"] == "callout"
+    assert (await http.get(f"/details/{eave.id}")).json()["called_from"][0]["subtitle"] == "section"
+    assert (await http.get("/details/detail-nope")).status_code == 404
+
+
 async def test_search_rejects_blank_query_and_returns_hits(client):
     http, app = client
     graph = await _linked_project(app)

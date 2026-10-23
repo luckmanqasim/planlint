@@ -169,6 +169,7 @@ class DetailLink(BaseModel):
     method: str = "proximity"  # a LinkMethod value
     rationale: str = ""
     via: str | None = None  # the annotation the hop came from
+    parent: str | None = None  # the view ('N/SHEET') this one was reached through
 
 
 # ---------------------------------------------------------------- link graph

@@ -98,7 +98,8 @@ _SHARED_EDGE = 0.3  # …along this much of the shorter side
 @dataclass(frozen=True)
 class ViewHop:
     """One element reaching one view (`key`, 'N/SHEET') `depth` hops from the plan:
-    `method` and `rationale` say how, `via` is the annotation the binding came from."""
+    `method` and `rationale` say how, `via` is the annotation the binding came from and
+    `parent` the view this one was reached through (None at depth 0)."""
 
     asset_id: str
     key: str
@@ -106,6 +107,7 @@ class ViewHop:
     method: str
     rationale: str
     via: str | None = None
+    parent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -216,7 +218,8 @@ def follow_views(
                     rationale = f"{' → '.join(path + (key,))}, titled '{_short(child.title)}'"
                 else:
                     named, rationale = True, f"{hop.key} calls out {key}"
-                queue.append((ViewHop(hop.asset_id, key, hop.depth + 1, hop.method, rationale, hop.via),
+                queue.append((ViewHop(hop.asset_id, key, hop.depth + 1, hop.method, rationale, hop.via,
+                                      parent=_shown(path, seen, hop.asset_id)),
                               path + (key,), named))
 
     roots = sorted(start, key=lambda h: h.depth)
@@ -614,6 +617,12 @@ def _dashed_lines(strokes: list[tuple[float, float, float]]) -> list[tuple[float
 
 
 # ------------------------------------------------------------------- helpers
+
+
+def _shown(path: tuple[str, ...], seen: set[tuple[str, str]], asset_id: str) -> str | None:
+    """The nearest view up a walked path that the element itself reaches — the parent
+    a view reached past unnamed ones hangs under."""
+    return next((key for key in reversed(path) if (asset_id, key) in seen), None)
 
 
 def _gap_to_outline(box: BBox, outline: BBox) -> float:

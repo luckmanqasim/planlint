@@ -30,7 +30,7 @@ export function LinkRow({ link, onNavigate, showFields }: RowProps) {
   return (
     <button
       onClick={() => onNavigate(link.node)}
-      title={`${methodLabel(link.method)} (${Math.round(link.confidence * 100)}% confidence)`}
+      title={`${methodLabel(link.method)}${link.rationale ? `: ${link.rationale}` : ""} (${Math.round(link.confidence * 100)}% confidence)`}
       className={`flex w-full flex-col gap-1 rounded border px-2 py-1.5 text-left text-xs hover:bg-surface-2 focus:outline-2 focus:-outline-offset-2 focus:outline-accent ${
         ai ? "border-dashed border-link/60" : "border-edge bg-surface-2/40"
       }`}

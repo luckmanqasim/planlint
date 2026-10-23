@@ -224,6 +224,16 @@ async def asset_context(asset_id: str, request: Request):
     return context
 
 
+@router.get("/details/{detail_id}")
+async def view_detail(detail_id: str, request: Request):
+    """One drawing view: the elements it applies to, the references that name it, the
+    views it calls out, and what is printed inside it."""
+    context = await _repo(request).detail_context(detail_id)
+    if context is None:
+        raise HTTPException(404, "view not found")
+    return context
+
+
 @router.get("/annotations/{annotation_id}")
 async def annotation_detail(annotation_id: str, request: Request):
     """One piece of drawing text with everything it links to and from."""

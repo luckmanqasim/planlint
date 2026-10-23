@@ -93,7 +93,7 @@ def _view_target(key: str, views: dict[str, Detail]) -> tuple[str, str, str]:
 def _detail_link(hop: ViewHop, views: dict[str, Detail]) -> DetailLink:
     sheet, number, kind = _view_target(hop.key, views)
     return DetailLink(asset_id=hop.asset_id, sheet_number=sheet, number=number, depth=hop.depth, kind=kind,
-                      method=LinkMethod(hop.method).value, rationale=hop.rationale, via=hop.via)
+                      method=LinkMethod(hop.method).value, rationale=hop.rationale, via=hop.via, parent=hop.parent)
 
 _OPENING_TYPES = (AssetType.DOOR, AssetType.FIRE_EXIT, AssetType.WINDOW)
 # Bindings that tie a view to one element by what points at it — these may seed the

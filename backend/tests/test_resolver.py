@@ -196,7 +196,7 @@ async def test_a_known_view_chain_reaches_finer_parts_never_back_up(monkeypatch)
         follows=lambda parent, child: draws_part_of(parent, child, per_sheet),
     )
     doc.close()
-    assert sorted((lk.sheet_number, lk.number, lk.depth, lk.rationale) for lk in result.links) == [
-        ("A1.7", "3", 0, "a reference beside it names 3/A1.7"),
-        ("A1.7", "5", 1, "3/A1.7 calls out 5/A1.7"),
+    assert sorted((lk.sheet_number, lk.number, lk.depth, lk.rationale, lk.parent) for lk in result.links) == [
+        ("A1.7", "3", 0, "a reference beside it names 3/A1.7", None),
+        ("A1.7", "5", 1, "3/A1.7 calls out 5/A1.7", "3/A1.7"),
     ]

@@ -211,6 +211,7 @@ async def resolve_reference_chain(
                     asset_id=asset_id, sheet_number=key[0], number=key[1], depth=depth, kind=kind,
                     rationale=f"{_name(came_from)} calls out {_name(key)}" if came_from
                     else f"a reference beside it names {_name(key)}",
+                    parent=_name(came_from) if came_from else None,
                 )
             )
             if not want:

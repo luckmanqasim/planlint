@@ -38,6 +38,10 @@ _LINK_KINDS: list[str] = [kind.value for kind in LinkKind]
 # How a node is presented when it is the other end of a link (a NodeRef).
 _REF_LABEL_ORDER = ("Annotation", "PhysicalAsset", "Definition", "Detail", "Sheet", "Regulation")
 _BATCH = 1000  # rows per UNWIND write
+# What a reviewer reads among the text printed inside a view (dimensions and tags are counted).
+VIEW_NOTE_ROLES = ["note", "title", "code_citation", "legend", "other"]
+_VIEW_NOTES = 60
+_WORDY = re.compile(r"[A-Za-z]")
 _RRF_K = 60  # reciprocal-rank-fusion constant (search)
 _LUCENE_SPECIAL = re.compile(r'([+\-!(){}\[\]^"~*?:\\/]|&&|\|\|)')
 
@@ -79,7 +83,7 @@ def node_ref(raw: dict) -> dict:
         subtitle = raw.get("kind") or "definition"
     elif label == "Detail":
         title = f"{number}/{sheet_number}" + (f" {raw['title']}" if raw.get("title") else "")
-        subtitle = "detail"
+        subtitle = raw.get("kind") or "detail"
     elif label == "Sheet":
         title = " — ".join(x for x in (sheet_number, raw.get("title")) if x) or "sheet"
         subtitle = "sheet"
@@ -96,7 +100,7 @@ def node_ref(raw: dict) -> dict:
         "role": raw.get("role"),
         "kind": raw.get("kind"),
         "type": raw.get("type"),
-        "key": raw.get("key"),
+        "key": f"{number}/{sheet_number}" if label == "Detail" else raw.get("key"),  # a view by its callout
         "fields": json.loads(fields) if isinstance(fields, str) else (fields or None),
         "sheet_id": raw.get("id") if label == "Sheet" else raw.get("sheet_id"),
         "page_number": raw.get("page") if label == "Regulation" else raw.get("page_number"),
@@ -520,7 +524,7 @@ class GraphRepository:
             "MATCH (:Document {id: $document_id})-[:HAS_SHEET]->(:Sheet)-[:HAS_DETAIL]->"
             "(n:Detail {sheet_number: lk.sheet_number, number: lk.number}) "
             "MERGE (a)-[r:DETAILED_BY]->(n) SET r.kind = lk.kind, r.depth = lk.depth, "
-            "r.method = lk.method, r.rationale = lk.rationale, r.via = lk.via",
+            "r.method = lk.method, r.rationale = lk.rationale, r.via = lk.via, r.parent = lk.parent",
             document_id=document_id,
             links=[lk.model_dump() for lk in links],
         )
@@ -764,6 +768,29 @@ class GraphRepository:
             "links": _links(row["links"]),
         }
 
+    async def detail_context(self, detail_id: str) -> dict | None:
+        """One view and everything around it: the elements it applies to (each hop's
+        depth, method, reason and the reference it came from), the references that name
+        it, the views it calls out and is called out from, and what is printed inside it
+        (its notes, and a count of all its text)."""
+        rows = await self._run(
+            "MATCH (s:Sheet)-[:HAS_DETAIL]->(dt:Detail {id: $id}) "
+            "RETURN dt {.id, .number, .sheet_number, .title, .scale, .kind, .bbox, .measurements} AS detail, "
+            "s.id AS sheet_id, s.document_id AS document_id, "
+            "[(a:PhysicalAsset)-[r:DETAILED_BY]->(dt) | {depth: coalesce(r.depth, 0), method: r.method, "
+            f"rationale: coalesce(r.rationale, ''), via: r.via, node: {_node('a')}}}] AS elements, "
+            f"[(x:Annotation)-[r:REFERS_TO]->(dt) | {{rationale: r.rationale, node: {_node('x')}}}] AS references, "
+            f"[(dt)-[:SEE_ALSO]->(c:Detail) | {_node('c')}] AS calls, "
+            f"[(p:Detail)-[:SEE_ALSO]->(dt) | {_node('p')}] AS called_from, "
+            "size([(x:Annotation)-[:WITHIN]->(dt) | x]) AS text_count, "
+            f"[(x:Annotation)-[:WITHIN]->(dt) WHERE x.role IN $roles | {_node('x')}] AS notes",
+            id=detail_id,
+            roles=VIEW_NOTE_ROLES,
+        )
+        if not rows:
+            return None
+        return view_context(rows[0])
+
     async def asset_context(self, asset_id: str) -> dict | None:
         """Everything connected to one asset: its measurement evidence (each tied
         to the node it came from), every link in and out, its detail chain and
@@ -775,7 +802,7 @@ class GraphRepository:
             "s.document_id AS document_id, "
             f"{_link_rows('a')} AS links, "
             "[(a)-[r:DETAILED_BY]->(dt:Detail) | {kind: r.kind, depth: coalesce(r.depth, 0), "
-            "method: r.method, rationale: coalesce(r.rationale, ''), via: r.via, "
+            "method: r.method, rationale: coalesce(r.rationale, ''), via: r.via, parent: r.parent, "
             f"node: {_node('dt')}}}] AS details, "
             "[(a)-[r:REFERENCES]->(t:Sheet) | {kind: r.kind, detail_num: r.detail_num, "
             f"confidence: r.confidence, node: {_node('t')}}}] AS references, "
@@ -1113,7 +1140,7 @@ class GraphRepository:
             "number: dt.number, title: dt.title, bbox: dt.bbox, "
             "kind: coalesce(r.kind, dt.kind), measurements: dt.measurements, "
             "notes: dt.notes, depth: coalesce(r.depth, 0), method: r.method, "
-            "rationale: coalesce(r.rationale, ''), via: r.via, "
+            "rationale: coalesce(r.rationale, ''), via: r.via, parent: r.parent, "
             "target_sheet_id: head([(sx:Sheet)-[:HAS_DETAIL]->(dt) | sx.id])}] AS details, "
             "size([(a)-[l]-() WHERE type(l) IN $kinds | l]) AS link_count",
             pid=project_id,
@@ -1149,6 +1176,35 @@ class GraphRepository:
             "sheets": sheets,
             "clauses": await self.get_clauses(project_id),
         }
+
+
+def view_context(row: dict) -> dict:
+    """A `detail_context` row as the API returns it: nodes as NodeRefs, elements by
+    depth, references and notes in reading order."""
+
+    def at(node: dict) -> tuple[float, float]:
+        box = node.get("bbox") or [0.0, 0.0]
+        return (box[1], box[0])
+
+    def reads(node: dict) -> bool:
+        # unclassified text names a material or a part ('COLLAR TIE'); a bare figure
+        # or a fragment ('12', "7'", 'MIN') is only counted
+        return node.get("role") != "other" or len(_WORDY.findall(node.get("text") or "")) >= 4
+
+    detail = {**row["detail"], "sheet_id": row["sheet_id"], "document_id": row["document_id"]}
+    measurements = detail.get("measurements")
+    detail["measurements"] = json.loads(measurements) if isinstance(measurements, str) else (measurements or {})
+    elements = [{**e, "node": node_ref(e["node"])} for e in row["elements"]]
+    return {
+        "detail": detail,
+        "elements": sorted(elements, key=lambda e: (e["depth"], e["node"]["title"])),
+        "references": [{**r, "node": node_ref(r["node"])}
+                       for r in sorted(row["references"], key=lambda r: (r["node"].get("sheet_id") or "", at(r["node"])))],
+        "calls": [node_ref(n) for n in row["calls"]],
+        "called_from": [node_ref(n) for n in row["called_from"]],
+        "text_count": row["text_count"],
+        "notes": [node_ref(n) for n in sorted(filter(reads, row["notes"]), key=at)[:_VIEW_NOTES]],
+    }
 
 
 def _snippet(text: str, q: str, width: int = 140) -> str:

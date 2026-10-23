@@ -65,9 +65,23 @@ const LABEL_KIND: Record<string, string> = {
   Regulation: "Code clause",
 };
 
+// A numbered drawing on a sheet, by what its title says it is.
+const VIEW_KIND: Record<string, string> = {
+  plan: "Plan",
+  section: "Section",
+  elevation: "Elevation",
+  schedule: "Schedule",
+  detail: "Detail",
+};
+
+export function viewKindLabel(kind: string | null): string {
+  return VIEW_KIND[kind ?? ""] ?? "Detail";
+}
+
 /** What kind of thing a node is, in plain words ("Room name", "Door schedule"). */
 export function nodeKindLabel(node: NodeRef): string {
   if (node.label === "Annotation" && node.role) return roleLabel(node.role as AnnotationRole);
+  if (node.label === "Detail") return viewKindLabel(node.kind);
   if (node.label === "PhysicalAsset") return assetTypeLabel(node.type ?? "other");
   if (node.label === "Definition") return DEFINITION_KIND[node.kind ?? node.subtitle] ?? "Spec";
   return LABEL_KIND[node.label] ?? node.subtitle;
@@ -178,10 +192,16 @@ export interface ConnectionGroup {
 
 // Groups for an element's connections, in the order an engineer checks them:
 // what it is, what governs it, where its numbers came from, the text around it,
-// where it sits, what else names it, and finally what the AI suggested.
+// where it sits, what else names it, and finally what the AI suggested. A callout
+// that applies a view to the element is listed with that view (the panel's
+// drawings list, with its reason), not here a second time.
 const GROUPS: { key: string; title: string; match: (e: LinkEdge) => boolean }[] = [
   { key: "defined", title: "Defined by", match: (e) => e.kind === "DEFINED_BY" && e.direction === "out" },
-  { key: "governed", title: "Notes that apply", match: (e) => e.kind === "APPLIES_TO" && e.direction === "in" },
+  {
+    key: "governed",
+    title: "Notes that apply",
+    match: (e) => e.kind === "APPLIES_TO" && e.direction === "in" && e.node.role !== "callout",
+  },
   { key: "measured", title: "Measured from", match: (e) => e.kind === "MEASURES" && e.direction === "in" },
   { key: "text", title: "Text on the drawing", match: (e) => e.kind === "ANNOTATES" && e.direction === "in" },
   { key: "spaces", title: "Spaces", match: (e) => e.kind === "CONNECTS" || e.kind === "WITHIN" },
