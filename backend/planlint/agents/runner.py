@@ -59,21 +59,30 @@ class AgentPaused(AgentFailed):
 
 
 def failure_reason(error: BaseException) -> str:
-    """Why an agent run failed, in words safe to store and show."""
+    """Why an agent run failed, in words safe to store and show. An HTTP status, when
+    the error carries one, decides; the provider's text is read only when it doesn't."""
     if isinstance(error, UsageLimitExceeded):
         return "it ran past its usage limit"
     if isinstance(error, UnexpectedModelBehavior):
         return "its output kept failing the grounding checks"
     status = getattr(error, "status_code", None)
+    if isinstance(status, int):
+        if status in (401, 403):
+            return "the API key was rejected"
+        if status == 429:
+            return "the model provider is rate-limiting requests"
+        if status == 404:
+            return "the configured model was not found"
+        if status >= 500:
+            return "the model provider is unavailable"
+        return f"the model call failed (HTTP {status})"  # the request itself was refused
     text = str(error)
-    if status in (401, 403) or any(code in text for code in ("401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED")):
+    if any(code in text for code in ("401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED")):
         return "the API key was rejected"
-    if status == 429 or "429" in text or "RESOURCE_EXHAUSTED" in text:
+    if "429" in text or "RESOURCE_EXHAUSTED" in text:
         return "the model provider is rate-limiting requests"
-    if status == 404 or "404" in text or "NOT_FOUND" in text:
+    if "404" in text or "NOT_FOUND" in text:
         return "the configured model was not found"
-    if isinstance(status, int) and status >= 500:
-        return "the model provider is unavailable"
     if isinstance(error, ModelAPIError) or isinstance(error, (ConnectionError, TimeoutError)):
         return "the model provider could not be reached"
     return f"the model call failed ({type(error).__name__})"

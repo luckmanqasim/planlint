@@ -14,7 +14,14 @@ from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.usage import UsageLimits
 
-from planlint.agents.runner import AgentFailed, AgentPaused, ModelBreaker, failure_reason, run_agent
+from planlint.agents.runner import (
+    AgentFailed,
+    AgentPaused,
+    ModelBreaker,
+    failure_kind,
+    failure_reason,
+    run_agent,
+)
 from planlint.agents.toolkit import SetTools
 from tests.conftest import FakeRepository
 
@@ -51,6 +58,30 @@ def test_failure_reasons_never_echo_provider_text(error, reason):
 )
 def test_provider_errors_read_by_their_status(error, reason):
     assert failure_reason(error) == reason
+
+
+@pytest.mark.parametrize(
+    "error, reason, kind",
+    [
+        # a request the provider refused as malformed (too long, bad arguments) is this
+        # run's problem: retrying it won't help, and the provider is fine
+        (ModelHTTPError(400, "m", {"message": "max tokens 4096 exceeded"}), "the model call failed (HTTP 400)", "run"),
+        # the status decides, whatever words the body happens to carry
+        (ModelHTTPError(503, "m", {"error": {"status": "NOT_FOUND"}}), "the model provider is unavailable", "provider"),
+    ],
+)
+def test_an_http_failure_is_read_by_its_status_first(error, reason, kind):
+    assert (failure_reason(error), failure_kind(error)) == (reason, kind)
+
+
+async def test_a_refused_request_never_pauses_the_model():
+    def refused(messages, info):
+        raise ModelHTTPError(400, "m", {"message": "context length exceeded"})
+
+    breaker = ModelBreaker(clock=Clock())
+    with pytest.raises(AgentFailed) as failure:
+        await _runner(refused, breaker)()
+    assert failure.value.kind == "run" and breaker.paused("m") is None
 
 
 class Clock:
