@@ -10,6 +10,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 
 import AgentSteps from "@/components/AgentSteps";
+import CiteChips from "@/components/CiteChips";
 import { api } from "@/lib/api";
 import { isQuestion, runCredit } from "@/lib/agents";
 import { nodeKindLabel } from "@/lib/links";
@@ -121,9 +122,9 @@ function Palette({ projectId, sheets, onClose, onNavigate }: Omit<Props, "open">
     document.getElementById(`${listId}-${active}`)?.scrollIntoView({ block: "nearest" });
   }, [active, listId]);
 
-  function choose(hit: SearchHit) {
+  function choose(node: NodeRef) {
     onClose();
-    onNavigate(hit);
+    onNavigate(node);
   }
 
   function onKeyDown(event: React.KeyboardEvent) {
@@ -199,7 +200,15 @@ function Palette({ projectId, sheets, onClose, onNavigate }: Omit<Props, "open">
               )}
               {answer && answerStatus === "done" && (
                 <>
-                  <p className={`text-sm ${answer.found ? "text-ink" : "text-ink-dim"}`}>{answer.answer}</p>
+                  <p className={`text-sm ${answer.found ? "text-ink" : "text-ink-dim"}`}>
+                    {answer.sentences.map((sentence, i) => (
+                      <span key={i}>
+                        {i > 0 && " "}
+                        {sentence.text}
+                        <CiteChips cites={sentence.cites} onNavigate={choose} />
+                      </span>
+                    ))}
+                  </p>
                   {answer.degraded && <p className="mt-1 text-review">{answer.degraded}</p>}
                   <div className="mt-2 flex flex-wrap items-center gap-x-3 text-[11px] text-ink-dim">
                     <span>{runCredit(answer)}</span>

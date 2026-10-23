@@ -7,6 +7,7 @@ import logging
 import re
 import shutil
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request, UploadFile
@@ -20,7 +21,7 @@ from planlint.agents.runner import AgentFailed
 from planlint.config import settings
 from planlint.ingest.vector_geometry import parse_scale
 from planlint.link.evidence import disagreements
-from planlint.models import Cited, Explanation, MeasurementEvidence, RunEvent
+from planlint.models import AnswerSentence, Cited, Explanation, MeasurementEvidence, RunEvent
 from planlint.verify.pipeline import run_full
 
 router = APIRouter()
@@ -268,7 +269,7 @@ def _agent_model(request: Request):
     return settings.planlint_agent_model or settings.planlint_text_model
 
 
-async def _cited(repo, items: list[Cited]) -> list[dict]:
+async def _cited(repo, items: Sequence[Cited | AnswerSentence]) -> list[dict]:
     refs = {ref["id"]: ref for ref in await repo.nodes_by_ids([c for item in items for c in item.cites])}
     return [{"text": item.text, "cites": [refs[c] for c in item.cites if c in refs]} for item in items]
 
@@ -353,10 +354,12 @@ async def ask(project_id: str, body: AskBody, request: Request):
     if run is None:
         answer, run = await ask_offline(question, repo=repo, project_id=project_id, embedder=embedder)
     await repo.save_agent_run(run)
+    sentences = await _cited(repo, answer.sentences)
     return {
-        "answer": answer.answer,
+        "answer": answer.text,
+        "sentences": sentences,
         "found": answer.found,
-        "cites": await repo.nodes_by_ids(answer.cites),
+        "cites": list({ref["id"]: ref for sentence in sentences for ref in sentence["cites"]}.values()),
         "agent_run_id": run.id,
         "model": run.model,
         "lookups": sum(1 for step in run.steps if step.kind == "tool"),

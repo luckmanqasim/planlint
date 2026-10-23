@@ -9,31 +9,14 @@
 import { useEffect, useRef, useState } from "react";
 
 import AgentSteps from "@/components/AgentSteps";
+import CiteChips from "@/components/CiteChips";
 import { api } from "@/lib/api";
 import { otherCites, runCredit } from "@/lib/agents";
-import { nodeKindLabel } from "@/lib/links";
 import type { CitedPoint, ExplainResult, NodeRef } from "@/lib/types";
 
 interface Props {
   assetId: string;
   onNavigate: (node: NodeRef) => void;
-}
-
-function Chips({ cites, onNavigate }: { cites: NodeRef[]; onNavigate: (node: NodeRef) => void }) {
-  return (
-    <span className="ml-1 inline-flex flex-wrap gap-1 align-baseline">
-      {cites.map((node) => (
-        <button
-          key={node.id}
-          onClick={() => onNavigate(node)}
-          title={`${nodeKindLabel(node)}: ${node.title}`}
-          className="max-w-40 truncate rounded bg-surface-2 px-1.5 py-px text-[10px] text-ink-dim hover:bg-edge hover:text-ink focus:outline-2 focus:outline-accent"
-        >
-          {node.title || nodeKindLabel(node)}
-        </button>
-      ))}
-    </span>
-  );
 }
 
 function Points({
@@ -50,7 +33,7 @@ function Points({
       {items.map((item, i) => (
         <li key={i} className="text-ink-dim">
           <span className="text-ink">{item.text}</span>
-          <Chips cites={otherCites(item.cites, assetId)} onNavigate={onNavigate} />
+          <CiteChips cites={otherCites(item.cites, assetId)} onNavigate={onNavigate} />
         </li>
       ))}
     </ul>

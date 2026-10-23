@@ -501,4 +501,6 @@ async def test_ask_offline(client):
     body = (await http.post("/projects/proj-1/ask", json={"question": "panic hardware?"})).json()
     assert body["offline"] is True and body["found"] is True
     assert "ann-note" in [c["id"] for c in body["cites"]]
+    (sentence,) = body["sentences"]  # each sentence with the nodes it rests on, resolved
+    assert sentence["text"] == body["answer"] and "ann-note" in [c["id"] for c in sentence["cites"]]
     assert app.state.repo.agent_runs[body["agent_run_id"]]["agent"] == "ask"

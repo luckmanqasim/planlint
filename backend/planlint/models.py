@@ -397,10 +397,24 @@ class Explanation(BaseModel):
     checks: list[Cited] = Field(default_factory=list, max_length=5)
 
 
-class Answer(BaseModel):
-    """An answer to a question about the drawing set, with its citations;
-    `found=False` is an honest "the drawings don't say"."""
+class AnswerSentence(BaseModel):
+    """One sentence of an answer, with the graph nodes it rests on."""
 
-    answer: str = Field(max_length=900)
-    cites: list[str] = Field(default_factory=list, max_length=12)
+    text: str = Field(max_length=300)
+    cites: list[str] = Field(default_factory=list, max_length=6)
+
+
+class Answer(BaseModel):
+    """An answer to a question about the drawing set, sentence by sentence, each with
+    its own citations; `found=False` is an honest "the drawings don't say"."""
+
+    sentences: list[AnswerSentence] = Field(min_length=1, max_length=6)
     found: bool = True
+
+    @property
+    def text(self) -> str:
+        return " ".join(sentence.text for sentence in self.sentences)
+
+    @property
+    def cites(self) -> list[str]:
+        return list(dict.fromkeys(cite for sentence in self.sentences for cite in sentence.cites))

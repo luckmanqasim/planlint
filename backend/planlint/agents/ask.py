@@ -1,10 +1,13 @@
 """Ask the set: a single-turn question about the drawing set, answered with citations.
 
-The agent searches the set and opens what the hits point to; its answer must cite
-nodes it opened, state only figures it read, and speak to compliance only through
-verdicts the checker reached on elements it opened ("does D2 comply?" is answered by
-opening D2 and reporting the checker, never by the model's own judgment). An answer
-with `found=False` — "the drawings don't say" — is accepted as honest.
+The agent searches the set and opens what the hits point to; it answers sentence by
+sentence, each sentence citing the nodes it rests on. It may cite only nodes it
+opened, state only figures it read, and speak to compliance only through verdicts the
+checker reached ("does D2 comply?" is answered by opening D2 and reporting the
+checker, never by the model's own judgment) — and a sentence's verdict words must
+hold for every element that sentence cites or names, so one element's verdict is
+never pinned on another the agent also opened. An answer with `found=False` — "the
+drawings don't say" — is accepted as honest.
 
 `ask_offline` is the no-model answer: the closest search matches, said plainly as
 matches rather than as an answer.
@@ -12,6 +15,7 @@ matches rather than as an answer.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from pydantic_ai import Agent, ModelRetry, RunContext
@@ -21,11 +25,11 @@ from planlint.agents.grounding import ungrounded_numbers, unseen, verdict_claims
 from planlint.agents.runner import run_agent
 from planlint.agents.toolkit import SET_TOOLS, Recorder, SetTools
 from planlint.agents.trajectory import now, offline_run
-from planlint.models import AgentRun, Answer, VerdictType
+from planlint.models import AgentRun, Answer, AnswerSentence, VerdictType
 
 ASK_LIMITS = UsageLimits(request_limit=8, tool_calls_limit=16)
 MAX_QUESTION = 500
-_MAX_ANSWER = 900
+_MAX_SENTENCE = 300
 
 _INSTRUCTIONS = """\
 You answer an engineer's question about one drawing set: its elements, the text
@@ -35,10 +39,12 @@ printed on its sheets, its schedules and notes, and the code clauses loaded with
 - Answer only from what you opened, and cite the ids that support the answer.
 - Compliance is the checker's call, not yours: open the element (open_asset) and
   report the checker's verdicts and reasons. Never judge compliance yourself.
+- Give each element's verdict a sentence of its own that names the element and
+  cites it.
 - Use only numbers you read. If the drawings don't say, set found to false and say
   what you looked for.
 
-Answer in two to four plain sentences.
+Answer in one to four plain sentences, each with the ids it rests on as its cites.
 """
 
 # Words that make a question a question, not a search: dropped before searching.
@@ -67,6 +73,48 @@ class AskDeps(SetTools):
     question: str = ""
 
 
+def _names(text: str, label: str) -> bool:
+    """Whether `text` names an element by its label, as a whole token ('D6', never the
+    D6 of D61). A label too short or too plain to name anything ('A') never does."""
+    label = label.strip()
+    if len(label) < 2 or not (any(c.isdigit() for c in label) or len(label) >= 4):
+        return False
+    return re.search(rf"(?<![A-Za-z0-9]){re.escape(label)}(?![A-Za-z0-9])", text, re.IGNORECASE) is not None
+
+
+def _verdict_problems(answer: Answer, recorder: Recorder) -> list[str]:
+    """Each sentence's verdict words, checked against the elements it cites or names:
+    a cited element must have reached every verdict the sentence states; a named one
+    too, or at least one of the opened elements sharing its label (a name alone can't
+    say which). A verdict about no opened element is bounced."""
+    problems: list[str] = []
+    for number, sentence in enumerate(answer.sentences, 1):
+        claims = verdict_claims(sentence.text)
+        if not claims:
+            continue
+        words = ", ".join(sorted(_VERDICT_WORDS[k] for k in claims))
+        cited = [c for c in dict.fromkeys(sentence.cites) if c in recorder.verdicts]
+        named = {label.casefold(): label for label in recorder.labels.values() if _names(sentence.text, label)}
+        if not cited and not named:
+            problems.append(
+                f"Sentence {number} states a verdict ({words}) without citing or naming an element you "
+                "opened. Open the element with open_asset, then name and cite it in that sentence."
+            )
+            continue
+        wrong = [recorder.labels.get(c) or c for c in cited if claims - recorder.verdicts[c]]
+        for key, label in named.items():
+            sharing = [a for a, other in recorder.labels.items() if other.casefold() == key]
+            if not any(claims <= recorder.verdicts[a] for a in sharing):
+                wrong.append(label)
+        if wrong := list(dict.fromkeys(wrong)):
+            problems.append(
+                f"Sentence {number} says {words}, which the checker didn't reach for "
+                f"{', '.join(wrong)}. A sentence's verdict words must hold for every element it cites "
+                "or names: give each element's verdict its own sentence, as open_asset reported it."
+            )
+    return problems
+
+
 def answer_problems(answer: Answer, recorder: Recorder) -> list[str]:
     """Why an answer can't be shown yet, as instructions the model can act on."""
     problems: list[str] = []
@@ -76,14 +124,8 @@ def answer_problems(answer: Answer, recorder: Recorder) -> list[str]:
         )
     if answer.found and not answer.cites:
         problems.append("Cite the ids that support the answer, or set found to false.")
-    allowed = set().union(*recorder.verdicts.values()) if recorder.verdicts else set()
-    if extra := verdict_claims(answer.answer) - allowed:
-        words = ", ".join(sorted(_VERDICT_WORDS[k] for k in extra))
-        problems.append(
-            f"Your answer claims a verdict ({words}) no element you opened has. Compliance is the "
-            "checker's call: open the element with open_asset and report its verdicts."
-        )
-    if figures := ungrounded_numbers(answer.answer, recorder.corpus):
+    problems += _verdict_problems(answer, recorder)
+    if figures := ungrounded_numbers(answer.text, recorder.corpus):
         problems.append(
             f"These figures appear in nothing you opened: {', '.join(figures)}. Use only numbers you read."
         )
@@ -128,10 +170,11 @@ async def ask_offline(question: str, *, repo, project_id: str, embedder) -> tupl
     if hits:
         names = "; ".join(h["title"] or h["kind"] for h in hits)
         text = f"Without AI this is a search, not an answer — the closest matches are: {names}."
-        answer = Answer(answer=text[: _MAX_ANSWER - 1] + "…" if len(text) > _MAX_ANSWER else text,
-                        cites=[h["id"] for h in hits], found=True)
+        text = text[: _MAX_SENTENCE - 1] + "…" if len(text) > _MAX_SENTENCE else text
+        answer = Answer(sentences=[AnswerSentence(text=text, cites=[h["id"] for h in hits])])
     else:
-        answer = Answer(answer=f"Nothing in this drawing set matches “{question[:200]}”.", found=False)
+        answer = Answer(sentences=[AnswerSentence(text=f"Nothing in this drawing set matches “{question[:200]}”.")],
+                        found=False)
     run = offline_run(project_id=project_id, agent="ask", subject=question, recorder=tools.recorder,
                       output=answer.model_dump(mode="json"), started_at=started)
     return answer, run

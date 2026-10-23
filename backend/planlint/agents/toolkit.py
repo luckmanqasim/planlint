@@ -45,6 +45,7 @@ class Recorder:
     seen: set[str] = field(default_factory=set)
     corpus: list[str] = field(default_factory=list)
     verdicts: dict[str, set[VerdictType]] = field(default_factory=dict)
+    labels: dict[str, str] = field(default_factory=dict)  # opened asset id → its label
 
     def record(self, call_id: str | None, tool: str, args: Mapping[str, Any], summary: str,
                seen: Iterable[str] = (), texts: Iterable[str | None] = ()) -> None:
@@ -172,6 +173,7 @@ class SetTools:
             "references": references, "citations": citations,
         }
         self.recorder.verdicts[asset_id] = allowed_claims(verdicts)
+        self.recorder.labels[asset_id] = asset.get("label") or ""
         label = asset.get("label") or asset["type"]
         self.recorder.record(
             call_id, "open_asset", args,

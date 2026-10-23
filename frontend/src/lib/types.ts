@@ -186,9 +186,10 @@ export interface ExplainResult extends AgentCredit {
 }
 
 export interface AskResult extends AgentCredit {
-  answer: string;
+  answer: string; // the sentences, joined
+  sentences: CitedPoint[]; // each sentence with the nodes it rests on
   found: boolean;
-  cites: NodeRef[];
+  cites: NodeRef[]; // every node the answer cites, in order
 }
 
 export interface AgentStep {

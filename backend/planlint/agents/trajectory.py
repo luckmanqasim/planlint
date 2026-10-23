@@ -40,6 +40,8 @@ def _answer_summary(output: Mapping[str, Any]) -> str:
     for key in ("summary", "answer", "text"):
         if isinstance(output.get(key), str) and output[key]:
             return output[key][:_NOTE_CHARS]
+    if isinstance(output.get("sentences"), list):  # an answer given sentence by sentence
+        return " ".join(str(s.get("text", "")) for s in output["sentences"])[:_NOTE_CHARS]
     return json.dumps(output)[:_NOTE_CHARS]
 
 
