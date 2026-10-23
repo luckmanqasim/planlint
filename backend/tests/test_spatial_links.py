@@ -218,6 +218,30 @@ async def test_a_reingest_with_agents_off_drops_the_earlier_conventions(tmp_path
     assert not {"conventions", "conventions_run"} & set(fake_repo.documents["doc-1"])
 
 
+async def test_a_paused_model_skips_convention_learning(tmp_path, fake_repo, monkeypatch):
+    from planlint.agents.runner import BREAKER, model_label
+
+    monkeypatch.setattr(spatial.settings, "planlint_offline_sample", False)
+    monkeypatch.setattr(spatial.settings, "planlint_ai_linking", False)
+    monkeypatch.setattr(spatial.settings, "planlint_agents", True)
+    path = _keynoted_plan(tmp_path)
+
+    async def no_entities(png, model):
+        return VlmPage(entities=[])
+
+    def never(messages, info):
+        raise AssertionError("a paused model is not called")
+
+    learner = FunctionModel(never)
+    BREAKER.failed(model_label(learner), "the API key was rejected")
+    monkeypatch.setattr(spatial, "detect_page", no_entities)
+    await spatial.ingest_floorplan(path, _document(fake_repo, path), fake_repo, model="vision",
+                                   link_model=learner)
+    assert fake_repo.documents["doc-1"]["ingested"] is True
+    assert not {"conventions", "conventions_run"} & set(fake_repo.documents["doc-1"])
+    assert not fake_repo.agent_runs
+
+
 async def test_offline_ingest_never_learns_conventions(tmp_path, fake_repo, monkeypatch):
     monkeypatch.setattr(spatial.settings, "planlint_offline_sample", True)
     path = _keynoted_plan(tmp_path)

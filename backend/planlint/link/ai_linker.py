@@ -362,7 +362,8 @@ async def propose_links(
                 name="linker", subject=sheet_id or "sheet", model=model, limits=LINK_LIMITS,
             )
         except AgentFailed as failure:  # this chunk stays unlinked; the rest proceed
-            runs.append(failure.run)
+            if failure.run is not None:  # a paused model was never called: nothing to keep
+                runs.append(failure.run)
             continue
         runs.append(run)
         for proposal in output.links:

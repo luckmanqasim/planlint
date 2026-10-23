@@ -75,6 +75,15 @@ async def test_grounded_proposals_become_ai_links():
     assert [step.tool for step in runs[0].steps if step.kind == "tool"] == ["elements_near"]
 
 
+async def test_a_paused_model_is_not_called_and_leaves_no_run():
+    from planlint.agents.runner import BREAKER, model_label
+
+    model, calls = scripted(answer([proposal("ann-near", "asset-w1")]))
+    BREAKER.failed(model_label(model), "the API key was rejected")
+    assert await _propose(model) == ([], {}, [])
+    assert calls == []
+
+
 async def test_target_must_be_seen_through_a_tool():
     model, calls = scripted(
         answer([proposal("ann-near", "asset-w1")]),  # beside it, but never looked at

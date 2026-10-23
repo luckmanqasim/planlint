@@ -487,6 +487,55 @@ async def test_explain_degrades_to_offline_when_the_agent_fails(tmp_path, monkey
             assert any(run["status"] == "failed" for run in app.state.repo.agent_runs.values())
 
 
+async def test_a_failing_model_is_tried_once_per_pause_not_on_every_explain(tmp_path, monkeypatch):
+    from pydantic_ai.exceptions import ModelHTTPError
+    from pydantic_ai.models.function import FunctionModel
+
+    calls = []
+
+    def down(messages, info):
+        calls.append(1)
+        raise ModelHTTPError(503, "m")
+
+    app = await _agent_client(tmp_path, monkeypatch, FunctionModel(down))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        async with app.router.lifespan_context(app):
+            await _seed_agents(app)
+            first = (await http.post("/assets/asset-d2/explain")).json()
+            assert first["offline"] is True and "unavailable" in first["degraded"]
+            again = (await http.post("/assets/asset-d2/explain")).json()
+            assert again["offline"] is True and "paused" in again["degraded"]
+            asked = (await http.post("/projects/proj-1/ask", json={"question": "panic hardware?"})).json()
+            assert asked["offline"] is True and "paused" in asked["degraded"]
+            assert len(calls) == 1  # the provider was tried once
+            runs = app.state.repo.agent_runs.values()
+            assert sum(run["status"] == "failed" for run in runs) == 1
+
+
+async def test_an_explanation_the_agent_could_not_ground_stands_until_explained_again(tmp_path, monkeypatch):
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+
+    calls = []
+
+    def ungrounded(messages, info):  # never opens the asset, so every answer is bounced
+        calls.append(1)
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"summary": "D2 is fine."})])
+
+    app = await _agent_client(tmp_path, monkeypatch, FunctionModel(ungrounded))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        async with app.router.lifespan_context(app):
+            await _seed_agents(app)
+            first = (await http.post("/assets/asset-d2/explain")).json()
+            assert first["offline"] is True and "grounding checks" in first["degraded"]
+            tried = len(calls)
+            second = (await http.post("/assets/asset-d2/explain")).json()
+            assert (second["cached"], second["agent_run_id"]) == (True, first["agent_run_id"])
+            assert "grounding checks" in second["degraded"] and len(calls) == tried
+            retried = (await http.post("/assets/asset-d2/explain", params={"refresh": "true"})).json()
+            assert retried["cached"] is False and len(calls) > tried
+
+
 async def test_ask_validates_question_and_project(client):
     http, app = client
     await _seed_agents(app)

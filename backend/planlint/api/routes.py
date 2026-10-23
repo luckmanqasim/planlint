@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import shutil
 import uuid
@@ -17,7 +18,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from planlint.agents.ask import MAX_QUESTION, ask_offline, ask_set
 from planlint.agents.explainer import explain_asset, explain_offline
-from planlint.agents.runner import AgentFailed
+from planlint.agents.runner import BREAKER, AgentFailed, AgentPaused, model_label
 from planlint.config import settings
 from planlint.ingest.vector_geometry import parse_scale
 from planlint.link.evidence import disagreements
@@ -269,6 +270,21 @@ def _agent_model(request: Request):
     return settings.planlint_agent_model or settings.planlint_text_model
 
 
+def _paused(seconds: float, reason: str, instead: str) -> str:
+    return f"AI is paused for {math.ceil(seconds)} s ({reason}); {instead}"
+
+
+def _offline_note(run: dict, model) -> str | None:
+    """Why a cached explanation was written without AI, while that still holds."""
+    if run["status"] != "offline":
+        return None
+    if run.get("fallback_reason"):
+        return (f"The explainer failed ({run['fallback_reason']}); this was written without AI. "
+                "Explain again to retry.")
+    pause = BREAKER.paused(model_label(model)) if model is not None else None
+    return _paused(pause[1], pause[0], "this was written without AI.") if pause else None
+
+
 async def _cited(repo, items: Sequence[Cited | AnswerSentence]) -> list[dict]:
     refs = {ref["id"]: ref for ref in await repo.nodes_by_ids([c for item in items for c in item.cites])}
     return [{"text": item.text, "cites": [refs[c] for c in item.cites if c in refs]} for item in items]
@@ -294,7 +310,11 @@ async def _explanation_payload(repo, run: dict, *, cached: bool, degraded: str |
 @router.post("/assets/{asset_id}/explain")
 async def explain(asset_id: str, request: Request, refresh: bool = False):
     """Why an asset got its verdicts, every point cited — written by the explainer
-    agent, or offline by the deterministic composer. Cached per verification run."""
+    agent, or offline by the deterministic composer. Cached per verification run: one
+    written without AI for want of a model (offline, or the model paused) is rewritten
+    once the model can be tried; one written because the explainer's own run failed
+    stands until explained again (`refresh`), so a failing model isn't re-run on every
+    request."""
     repo = _repo(request)
     project_id = (await repo.node_projects([asset_id])).get(asset_id)
     if project_id is None or await repo.asset_context(asset_id) is None:
@@ -302,22 +322,30 @@ async def explain(asset_id: str, request: Request, refresh: bool = False):
     verification_run = await repo.latest_run_id(project_id)
     model = _agent_model(request)
     cached = None if refresh else await repo.cached_explanation(asset_id, verification_run)
-    # An explanation written offline is re-written once a model is available.
-    if cached is not None and not (model is not None and cached["status"] == "offline"):
-        return await _explanation_payload(repo, cached, cached=True)
+    if cached is not None and (
+        model is None or cached["status"] != "offline" or cached.get("fallback_reason")
+        or BREAKER.paused(model_label(model))
+    ):
+        return await _explanation_payload(repo, cached, cached=True, degraded=_offline_note(cached, model))
 
     degraded = None
+    fallback_reason = ""
     run = None
     if model is not None:
         try:
             _explanation, run = await explain_asset(
                 asset_id, repo=repo, project_id=project_id, embedder=request.app.state.embedder, model=model,
             )
+        except AgentPaused as paused:
+            degraded = _paused(paused.retry_in, str(paused), "this was written without AI.")
         except AgentFailed as failure:
             await repo.save_agent_run(failure.run)
             degraded = f"The explainer failed ({failure}); this was written without AI."
+            if failure.kind == "run":  # retrying the same run is unlikely to cure it
+                fallback_reason = str(failure)
     if run is None:
         _explanation, run = await explain_offline(asset_id, repo=repo, project_id=project_id)
+        run = run.model_copy(update={"fallback_reason": fallback_reason})
     await repo.save_agent_run(run)
     await repo.link_explanation(asset_id, run.id, verification_run)
     return await _explanation_payload(repo, run.model_dump(mode="json"), cached=False, degraded=degraded)
@@ -348,6 +376,8 @@ async def ask(project_id: str, body: AskBody, request: Request):
         try:
             answer, run = await ask_set(question, repo=repo, project_id=project_id, embedder=embedder,
                                         model=model)
+        except AgentPaused as paused:
+            degraded = _paused(paused.retry_in, str(paused), "these are search matches instead.")
         except AgentFailed as failure:
             await repo.save_agent_run(failure.run)
             degraded = f"The ask agent failed ({failure}); these are search matches instead."

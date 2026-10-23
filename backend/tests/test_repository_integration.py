@@ -429,6 +429,15 @@ async def test_agent_runs_and_explanations_round_trip(repo, project_id):
     await repo.link_explanation(asset_id, run.id, "run-A")
     assert (await repo.cached_explanation(asset_id, "run-A"))["id"] == run.id
     assert await repo.cached_explanation(asset_id, "run-B") is None
+    # An offline explanation standing in for a failed run keeps why, so it is served
+    # as is rather than re-running the explainer on every request.
+    fallback = AgentRun(project_id=project_id, agent="explainer", subject=asset_id, model="offline",
+                        status="offline", output={"summary": "too narrow"},
+                        fallback_reason="its output kept failing the grounding checks")
+    await repo.save_agent_run(fallback)
+    await repo.link_explanation(asset_id, fallback.id, "run-B")
+    cached = await repo.cached_explanation(asset_id, "run-B")
+    assert (cached["id"], cached["fallback_reason"]) == (fallback.id, "its output kept failing the grounding checks")
 
     from planlint.models import Link, LinkKind, LinkMethod
     await repo.save_links([Link(source_id=graph["note"].id, source_label="Annotation", target_id=asset_id,

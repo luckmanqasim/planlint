@@ -540,6 +540,16 @@ class FakeRepository:
         )
 
 
+@pytest.fixture(autouse=True)
+def _models_unpaused():
+    """The model breaker is process-wide; no test inherits another's pause."""
+    from planlint.agents.runner import BREAKER
+
+    BREAKER.reset()
+    yield
+    BREAKER.reset()
+
+
 @pytest.fixture
 def fake_repo() -> FakeRepository:
     return FakeRepository()

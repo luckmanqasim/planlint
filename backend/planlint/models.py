@@ -379,6 +379,8 @@ class AgentRun(BaseModel):
     output_tokens: int = 0
     started_at: str = ""
     finished_at: str = ""
+    # An offline run written because an agent's own run failed: why, in clean words.
+    fallback_reason: str = ""
 
 
 class Cited(BaseModel):

@@ -942,7 +942,7 @@ class GraphRepository:
             "r.model = $model, r.status = $status, r.steps = $steps, r.output = $output, "
             "r.requests = $requests, r.input_tokens = $input_tokens, "
             "r.output_tokens = $output_tokens, r.started_at = $started_at, "
-            "r.finished_at = $finished_at",
+            "r.finished_at = $finished_at, r.fallback_reason = $fallback_reason",
             pid=run.project_id,
             id=run.id,
             agent=run.agent,
@@ -956,6 +956,7 @@ class GraphRepository:
             output_tokens=run.output_tokens,
             started_at=run.started_at,
             finished_at=run.finished_at,
+            fallback_reason=run.fallback_reason,
         )
 
     async def get_agent_run(self, run_id: str) -> dict | None:

@@ -23,7 +23,7 @@ from typing import Awaitable, Callable
 import pymupdf
 
 from planlint.agents.conventions import Conventions, convention_sample, learn_conventions
-from planlint.agents.runner import AgentFailed
+from planlint.agents.runner import AgentFailed, AgentPaused
 from planlint.config import settings
 from planlint.ingest import dimensions
 from planlint.ingest import raster_geometry
@@ -371,6 +371,10 @@ async def _learn_conventions(
             sample, model, project_id=document.get("project_id", ""), document_id=document["id"],
             marks=marks, room_keys=room_keys,
         )
+    except AgentPaused as paused:
+        await emit(RunEvent(stage="ingest:spatial", level="warning",
+                            message=f"Convention learning skipped: AI is paused ({paused})"))
+        return None, definitions, None
     except AgentFailed as failure:
         await repo.save_agent_run(failure.run)
         await emit(RunEvent(stage="ingest:spatial", message=f"Convention learning skipped ({failure})",
