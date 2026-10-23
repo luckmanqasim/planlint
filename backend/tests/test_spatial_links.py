@@ -176,6 +176,48 @@ async def test_spatial_learns_conventions_in_real_mode(tmp_path, fake_repo, monk
     assert heading["role"] == "note"
 
 
+_EARLIER = {"opening_tag": None, "room_number": None, "note_headings": ["SHEET KEYNOTES"]}
+
+
+async def test_a_reingest_that_learns_nothing_drops_the_earlier_conventions(tmp_path, fake_repo, monkeypatch):
+    monkeypatch.setattr(spatial.settings, "planlint_offline_sample", False)
+    monkeypatch.setattr(spatial.settings, "planlint_ai_linking", False)
+    monkeypatch.setattr(spatial.settings, "planlint_agents", True)
+    path = _keynoted_plan(tmp_path)
+    document = _document(fake_repo, path)
+    await fake_repo.set_document_conventions("doc-1", _EARLIER, "agentrun-earlier")
+
+    async def no_entities(png, model):
+        return VlmPage(entities=[])
+
+    def learns_nothing(messages, info):
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {})])
+
+    monkeypatch.setattr(spatial, "detect_page", no_entities)
+    await spatial.ingest_floorplan(path, document, fake_repo, model="vision",
+                                   link_model=FunctionModel(learns_nothing))
+    stored = fake_repo.documents["doc-1"]
+    assert "conventions" not in stored  # the drawing was read with the built-in patterns only
+    run = fake_repo.agent_runs[stored["conventions_run"]]  # …and this run is why
+    assert (run["agent"], run["status"]) == ("conventions", "ok")
+
+
+async def test_a_reingest_with_agents_off_drops_the_earlier_conventions(tmp_path, fake_repo, monkeypatch):
+    monkeypatch.setattr(spatial.settings, "planlint_offline_sample", False)
+    monkeypatch.setattr(spatial.settings, "planlint_ai_linking", False)
+    monkeypatch.setattr(spatial.settings, "planlint_agents", False)
+    path = _keynoted_plan(tmp_path)
+    document = _document(fake_repo, path)
+    await fake_repo.set_document_conventions("doc-1", _EARLIER, "agentrun-earlier")
+
+    async def no_entities(png, model):
+        return VlmPage(entities=[])
+
+    monkeypatch.setattr(spatial, "detect_page", no_entities)
+    await spatial.ingest_floorplan(path, document, fake_repo, model="vision", link_model="unused")
+    assert not {"conventions", "conventions_run"} & set(fake_repo.documents["doc-1"])
+
+
 async def test_offline_ingest_never_learns_conventions(tmp_path, fake_repo, monkeypatch):
     monkeypatch.setattr(spatial.settings, "planlint_offline_sample", True)
     path = _keynoted_plan(tmp_path)

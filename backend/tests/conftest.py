@@ -74,8 +74,13 @@ class FakeRepository:
         self.documents[document_id]["ingested"] = True
 
     async def set_document_conventions(self, document_id, conventions, agent_run_id) -> None:
-        self.documents[document_id]["conventions"] = json.dumps(conventions)
-        self.documents[document_id]["conventions_run"] = agent_run_id
+        document = self.documents[document_id]
+        for key, value in (("conventions", json.dumps(conventions) if conventions is not None else None),
+                           ("conventions_run", agent_run_id)):
+            if value is None:
+                document.pop(key, None)  # Neo4j drops a property set to null
+            else:
+                document[key] = value
 
     # -- sheets / assets
     async def create_sheet(self, sheet_id, document_id, page_number, width, height,

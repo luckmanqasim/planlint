@@ -357,10 +357,11 @@ async def _learn_conventions(
     sheet_ids: Sequence[str],
     definitions: list[Definition],
     schedule_marks: Sequence[str],
-) -> tuple[Conventions | None, list[Definition]]:
+) -> tuple[Conventions | None, list[Definition], str | None]:
     """Learn how this set drafts its tags (real mode) and, when it prints its notes
-    under its own headings, re-read the notes with them. The learner's run is kept
-    either way; a failure leaves the built-in patterns to it."""
+    under its own headings, re-read the notes with them. Returns what was learned
+    (None for nothing), the definitions and the learner's run id; the run is kept
+    either way, and a failure leaves the built-in patterns to it."""
     index = DefinitionIndex(definitions)
     marks = sorted(set(schedule_marks) | index.keys("door") | index.keys("window"))
     room_keys = sorted(index.keys("room"))
@@ -374,11 +375,10 @@ async def _learn_conventions(
         await repo.save_agent_run(failure.run)
         await emit(RunEvent(stage="ingest:spatial", message=f"Convention learning skipped ({failure})",
                             level="warning"))
-        return None, definitions
+        return None, definitions, failure.run.id
     await repo.save_agent_run(run)
     if conventions.empty:
-        return None, definitions
-    await repo.set_document_conventions(document["id"], conventions.to_json(), run.id)
+        return None, definitions, run.id
     learned = [
         f"{label} {source}"
         for label, source in (("door/window tags", conventions.opening_tag_source),
@@ -397,7 +397,7 @@ async def _learn_conventions(
                 )
             except Exception:  # a page whose notes can't be read defines nothing
                 pass
-    return conventions, definitions
+    return conventions, definitions, run.id
 
 
 async def ingest_floorplan(
@@ -540,11 +540,17 @@ async def ingest_floorplan(
             except Exception:  # a page whose tables/notes can't be read defines nothing
                 pass
         conventions: Conventions | None = None
+        conventions_run: str | None = None
         if link_model is not None and settings.planlint_agents and not settings.planlint_offline_sample:
-            conventions, definitions = await _learn_conventions(
+            conventions, definitions, conventions_run = await _learn_conventions(
                 document, repo, link_model, emit, doc, runs_by_page, sheet_types, sheet_ids,
                 definitions, list(schedule_index),
             )
+        # Always recorded, so the document never keeps conventions an earlier read
+        # learned but this one didn't use (cleared when nothing was learned).
+        await repo.set_document_conventions(
+            document_id, conventions.to_json() if conventions is not None else None, conventions_run
+        )
         definition_index = DefinitionIndex(definitions)
         for spec in spec_index.values():
             if spec.page_number is not None and 0 <= spec.page_number < total:

@@ -357,14 +357,14 @@ class GraphRepository:
         )
 
     async def set_document_conventions(
-        self, document_id: str, conventions: dict, agent_run_id: str
+        self, document_id: str, conventions: dict | None, agent_run_id: str | None
     ) -> None:
-        """Store the drafting conventions learned for a floor plan, and the run that
-        learned them."""
+        """Record the drafting conventions a floor plan's latest ingestion used, and the
+        learner run behind them; None clears them (nothing learned, or no learner)."""
         await self._run(
             "MATCH (d:Document {id: $id}) SET d.conventions = $conventions, d.conventions_run = $rid",
             id=document_id,
-            conventions=json.dumps(conventions),
+            conventions=json.dumps(conventions) if conventions is not None else None,
             rid=agent_run_id,
         )
 
