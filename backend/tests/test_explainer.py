@@ -152,3 +152,24 @@ async def test_offline_composer_explains_a_disagreement():
     allowed = tools.recorder.verdicts["asset-d2"]
     assert explanation_problems(explanation, tools.recorder, "asset-d2", allowed) == []
     assert isinstance(explanation, Explanation)
+
+
+async def test_an_explanation_cites_the_drawing_view_it_opened():
+    with_view = {**GOOD, "checks": [
+        {"text": "Check the jamb detail, which leaves a 5/8\" gap at the hinge side.", "cites": ["detail-jamb", "ann-gap"]},
+    ]}
+    calls = []
+
+    def model_fn(messages, info: AgentInfo) -> ModelResponse:
+        calls.append(1)
+        if len(calls) == 1:
+            return ModelResponse(parts=[ToolCallPart("open_asset", {"asset_id": "asset-d2"})])
+        if len(calls) == 2:
+            return ModelResponse(parts=[ToolCallPart("open_view", {"detail_id": "detail-jamb"})])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, with_view)])
+
+    repo = await _repo()
+    explanation, run = await explain_asset("asset-d2", repo=repo, project_id=PROJECT, embedder=None,
+                                           model=FunctionModel(model_fn))
+    assert explanation.checks[0].cites == ["detail-jamb", "ann-gap"]
+    assert [(step.kind, step.tool) for step in run.steps][:2] == [("tool", "open_asset"), ("tool", "open_view")]

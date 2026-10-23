@@ -765,6 +765,7 @@ project, reads as "not in this project".
 | `open_text(annotation_id)` | the text, its role and parsed value, its links |
 | `open_clause(regulation_id)` | clause id, title, hierarchy, text, ancestors |
 | `open_definition(definition_id)` | a schedule row's fields, a note's text and scope, its links |
+| `open_view(detail_id)` | a drawing view (section, elevation, detail): the elements it applies to and why, the callouts naming it, the views it calls out, the notes printed inside it |
 
 The recorder logs each call by tool-call id (tool, arguments, a one-line summary,
 the node ids returned) and accumulates what the agent has *seen* (citations must come

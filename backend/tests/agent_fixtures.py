@@ -1,7 +1,8 @@
 """A small linked project for agent tests, on the in-memory repository: door D2 whose
 schedule row says 36 in while its dimension line says 30 in (so the checker held it
-for review), the note and dimension text around it, its schedule row, the clause
-that governs it — and a second project whose door no tool may open."""
+for review), the note and dimension text around it, its schedule row, the jamb detail
+its callout names, the clause that governs it — and a second project whose door no
+tool may open."""
 
 from __future__ import annotations
 
@@ -11,6 +12,8 @@ from planlint.models import (
     AssetType,
     CheckResult,
     Definition,
+    Detail,
+    DetailLink,
     Link,
     LinkKind,
     LinkMethod,
@@ -37,6 +40,7 @@ async def seed_linked_project(repo: FakeRepository) -> dict:
                                "filename": f"{doc}.pdf", "path": f"/tmp/{doc}.pdf"}
     await repo.create_sheet("sheet-1", "doc-plan", 0, 612, 792, None, None, sheet_number="A1.1")
     await repo.create_sheet("sheet-x", "doc-other", 0, 612, 792, None, None, sheet_number="A1.1")
+    await repo.create_sheet("sheet-5", "doc-plan", 1, 612, 792, None, None, sheet_number="A5.1")
 
     door = PhysicalAsset(
         id="asset-d2", type=AssetType.DOOR, label="D2", bbox=(100, 100, 130, 106),
@@ -76,6 +80,20 @@ async def seed_linked_project(repo: FakeRepository) -> dict:
         Link(source_id="asset-d2", source_label="PhysicalAsset", target_id="def-d2",
              target_label="Definition", kind=LinkKind.DEFINED_BY, method=LinkMethod.KEY_MATCH,
              confidence=0.95),
+    ])
+    jamb = Detail(id="detail-jamb", sheet_number="A5.1", number="3", title="DOOR JAMB", kind="detail",
+                  scale="SCALE: 3\" =1'-0\"", bbox=(20, 20, 300, 300))
+    gap = Annotation(id="ann-gap", page_number=1, text='5/8" GAP @ HINGE SIDE', bbox=(60, 80, 160, 88),
+                     role=AnnotationRole.NOTE)
+    await repo.save_annotations("sheet-5", [gap])
+    await repo.save_details("doc-plan", [jamb], [
+        DetailLink(asset_id="asset-d2", sheet_number="A5.1", number="3", method="containment",
+                   rationale="callout 3/A5.1 is drawn on it"),
+    ])
+    await repo.save_links([
+        Link(source_id="ann-gap", source_label="Annotation", target_id="detail-jamb", target_label="Detail",
+             kind=LinkKind.WITHIN, method=LinkMethod.CONTAINMENT, confidence=0.9,
+             rationale="printed in view 3/A5.1"),
     ])
     await repo.write_verdict(
         "asset-d2", "reg-1", "run-1",

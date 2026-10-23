@@ -2,7 +2,8 @@
 
 `SetTools` is an agent run's deps. Each tool returns a compact view of one part of
 the graph — an asset with its evidence, verdicts and links, a piece of drawing text,
-a clause, a definition, search hits — and records the call: which nodes the agent
+a clause, a definition, a drawing view (a section, a detail) with what it applies to,
+search hits — and records the call: which nodes the agent
 has now seen (citations must come from these), the text it read (any magnitude the
 agent states must appear in it), and, per asset, the verdicts it may speak to.
 
@@ -27,6 +28,7 @@ from planlint.models import MeasurementEvidence, Parameter, VerdictType
 NOT_IN_PROJECT = {"error": "not in this project"}
 _MAX_LINKS = 40
 _MAX_CLAUSE_TEXT = 1500
+_MAX_TEXT = 200
 
 
 @dataclass
@@ -160,7 +162,7 @@ class SetTools:
         ]
         links = [_link_view(lk) for lk in context["links"][:_MAX_LINKS]]
         details = [{"id": d["node"]["id"], "title": d["node"].get("title"), "kind": d["kind"],
-                    "depth": d["depth"]} for d in context["details"]]
+                    "depth": d["depth"], "why": d.get("rationale") or ""} for d in context["details"]]
         references = [{"id": r["node"]["id"], "title": r["node"].get("title"), "kind": r["kind"],
                        "detail_num": r.get("detail_num")} for r in context["references"]]
         citations = [{"id": c["node"]["id"], "title": c["node"].get("title")} for c in context["citations"]]
@@ -187,7 +189,44 @@ class SetTools:
             texts=[label, *measurements.values()]
             + [t for e in evidence for t in (e["value"], (e["from"] or {}).get("title"))]
             + [t for v in verdict_view for t in (v["measured"], v["required"], v["reason"])]
-            + [lk["title"] for lk in links],
+            + [lk["title"] for lk in links] + [d["why"] for d in details],
+        )
+        return view
+
+    async def open_view(self, detail_id: str, *, call_id: str | None = None) -> dict:
+        args = {"detail_id": detail_id}
+        if not await self._in_project(detail_id):
+            return await self._refuse(call_id, "open_view", args)
+        context = await self.repo.detail_context(detail_id)
+        if context is None:
+            return await self._refuse(call_id, "open_view", args)
+        detail = context["detail"]
+
+        def views(nodes) -> list[dict]:
+            return [{"id": n["id"], "title": (n.get("title") or "")[:120], "kind": n.get("subtitle")} for n in nodes]
+
+        applies = [
+            {"id": e["node"]["id"], "title": (e["node"].get("title") or "")[:120],
+             "kind": e["node"].get("subtitle"), "depth": e["depth"], "why": e.get("rationale") or ""}
+            for e in context["elements"][:_MAX_LINKS]
+        ]
+        named_by = [{"id": r["node"]["id"], "text": (r["node"].get("title") or "")[:120]}
+                    for r in context["references"][:_MAX_LINKS]]
+        notes = [{"id": n["id"], "text": (n.get("title") or "")[:_MAX_TEXT]} for n in context["notes"][:_MAX_LINKS]]
+        view = {
+            "id": detail["id"], "view": f"{detail['number']}/{detail['sheet_number']}",
+            "title": detail.get("title") or "", "kind": detail.get("kind"), "sheet": detail["sheet_number"],
+            "scale": detail.get("scale") or None, "applies_to": applies, "named_by": named_by,
+            "calls": views(context["calls"]), "called_from": views(context["called_from"]),
+            "notes": notes, "text_count": context["text_count"],
+        }
+        self.recorder.record(
+            call_id, "open_view", args,
+            f"{view['view']} {view['title']}: applies to {len(applies)} element(s), {len(notes)} note(s)".strip(),
+            seen=[detail["id"], *(a["id"] for a in applies), *(r["id"] for r in named_by),
+                  *(v["id"] for v in view["calls"] + view["called_from"]), *(n["id"] for n in notes)],
+            texts=[view["title"], view["scale"], *(a["title"] for a in applies), *(a["why"] for a in applies),
+                   *(n["text"] for n in notes), *(v["title"] for v in view["calls"] + view["called_from"])],
         )
         return view
 
@@ -275,6 +314,14 @@ async def open_asset(ctx: RunContext[SetTools], asset_id: str) -> dict:
     return await ctx.deps.open_asset(asset_id, call_id=ctx.tool_call_id)
 
 
+async def open_view(ctx: RunContext[SetTools], detail_id: str) -> dict:
+    """Open one drawing view — a section, elevation, enlarged plan or detail — by its
+    node id (an element's `details` lists the views that show it): what it is and its
+    scale, the elements it applies to and why, the callouts that name it, the views it
+    calls out and is called out from, and the notes printed inside it."""
+    return await ctx.deps.open_view(detail_id, call_id=ctx.tool_call_id)
+
+
 async def open_text(ctx: RunContext[SetTools], annotation_id: str) -> dict:
     """Open one piece of drawing text: what it says, its role, the value it reads as,
     and what it links to."""
@@ -292,4 +339,4 @@ async def open_definition(ctx: RunContext[SetTools], definition_id: str) -> dict
     return await ctx.deps.open_definition(definition_id, call_id=ctx.tool_call_id)
 
 
-SET_TOOLS = [search_set, open_asset, open_text, open_clause, open_definition]
+SET_TOOLS = [search_set, open_asset, open_text, open_clause, open_definition, open_view]

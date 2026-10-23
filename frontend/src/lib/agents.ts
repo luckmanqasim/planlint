@@ -21,6 +21,7 @@ const TOOL_VERB: Record<string, string> = {
   open_text: "Read text",
   open_clause: "Read clause",
   open_definition: "Opened schedule row",
+  open_view: "Opened drawing",
   elements_near: "Looked around",
   elements_named: "Looked up names",
   leader_targets: "Followed a leader",

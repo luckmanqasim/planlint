@@ -68,3 +68,20 @@ def test_verdict_measure_follows_the_required_unit():
     assert verdict_measure(30.0, ">= 32 in") == "30 in"
     assert verdict_measure(5.5, ">= 6.5 m²") == "5.5 m²"
     assert verdict_measure(None, "<= 1:12") is None
+
+
+async def test_open_view_reports_what_a_view_applies_to_and_holds():
+    tools = await _tools()
+    door = await tools.open_asset("asset-d2", call_id="c1")
+    assert door["details"] == [{"id": "detail-jamb", "title": "3/A5.1 DOOR JAMB", "kind": "detail", "depth": 0,
+                                "why": "callout 3/A5.1 is drawn on it"}]
+    view = await tools.open_view("detail-jamb", call_id="c2")
+    assert (view["view"], view["title"], view["kind"], view["scale"]) == (
+        "3/A5.1", "DOOR JAMB", "detail", "SCALE: 3\" =1'-0\"")
+    assert view["applies_to"] == [{"id": "asset-d2", "title": "D2", "kind": "door", "depth": 0,
+                                   "why": "callout 3/A5.1 is drawn on it"}]
+    assert view["notes"] == [{"id": "ann-gap", "text": '5/8" GAP @ HINGE SIDE'}]
+    assert {"detail-jamb", "asset-d2", "ann-gap"} <= tools.recorder.seen
+    assert any('5/8"' in text for text in tools.recorder.corpus)  # a number it may now state
+    assert tools.recorder.calls["c2"].tool == "open_view"
+    assert await tools.open_view("detail-nope", call_id="c3") == {"error": "not in this project"}

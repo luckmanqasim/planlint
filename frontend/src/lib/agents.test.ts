@@ -23,6 +23,7 @@ describe("stepLabel", () => {
     expect(stepLabel(step("tool", "open_asset", "door D2: 2 reading(s)"))).toBe("Opened: door D2: 2 reading(s)");
     expect(stepLabel(step("tool", "search_set", "3 match(es) for “D4”"))).toBe("Searched: 3 match(es) for “D4”");
     expect(stepLabel(step("tool", "elements_near"))).toBe("Looked around");
+    expect(stepLabel(step("tool", "open_view", "3/A5.1 DOOR JAMB"))).toBe("Opened drawing: 3/A5.1 DOOR JAMB");
     expect(stepLabel(step("retry", "", "Write a full sentence."))).toBe("Corrected: Write a full sentence.");
     expect(stepLabel(step("answer", "", "D2 was held for review."))).toBe("Answered");
   });
