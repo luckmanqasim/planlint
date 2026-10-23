@@ -120,7 +120,7 @@ class FakeRepository:
             self.details.append(
                 {
                     "id": dt.id, "sheet_number": dt.sheet_number, "number": dt.number,
-                    "title": dt.title, "bbox": list(dt.bbox), "kind": dt.kind,
+                    "title": dt.title, "scale": dt.scale, "bbox": list(dt.bbox), "kind": dt.kind,
                     "measurements": {getattr(k, "value", k): v for k, v in dt.measurements.items()},
                     "notes": dt.notes,
                     "parent_sheet": dt.parent_sheet, "parent_number": dt.parent_number,

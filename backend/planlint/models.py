@@ -145,8 +145,9 @@ class Detail(BaseModel):
     sheet_number: str  # the sheet the detail lives on, e.g. 'A1.7'
     number: str  # the detail's own number, e.g. '3'
     title: str = ""
+    scale: str = ""  # as printed under its title ('SCALE: 1-1/2" =1'-0"')
     bbox: BBox  # the detail's region on the target sheet (PDF points)
-    kind: str = "detail"  # section | detail | elevation (from the referencing callout)
+    kind: str = "detail"  # plan | section | elevation | schedule | detail
     measurements: dict[Parameter, float] = Field(default_factory=dict)
     notes: list[str] = Field(default_factory=list)
     # the detail whose region first referenced this one (by sheet+number, the node's key)
@@ -220,6 +221,7 @@ class Annotation(BaseModel):
     unit: str | None = None  # 'in' | 'm2' | 'ratio'
     citations: list[str] = Field(default_factory=list)  # code clause ids it cites
     refs: list[str] = Field(default_factory=list)  # sheet numbers it mentions
+    callouts: list[str] = Field(default_factory=list)  # views it points at, 'N/SHEET' ('3/A4.0')
 
 
 DefinitionKind = Literal[

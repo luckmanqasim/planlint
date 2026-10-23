@@ -64,6 +64,7 @@ from planlint.link.graph import DocumentLinks, PageArtifacts, annotation_lookup
 from planlint.link.grid import GridLine, detect_grid, grid_ref
 from planlint.link.roles import AREA_ANNOT as _AREA_ANNOT, RoleContext, build_annotations, norm_text
 from planlint.link.text_layer import TextRun, extract_text_runs, runs_from_labels
+from planlint.link.views import views_on_page
 from planlint.models import (
     Annotation,
     AssetType,
@@ -466,12 +467,25 @@ async def ingest_floorplan(
         # keynote legends and numbered general notes, wherever they're printed.
         runs_by_page: list[list[TextRun]] = []
         definitions: list[Definition] = []
+        view_details: list[Detail] = []  # every numbered view, from its title bar
         for i, st in enumerate(sheet_types):
             try:
                 runs = await asyncio.to_thread(extract_text_runs, doc[i])
             except Exception:
                 runs = []
             runs_by_page.append(runs)
+            if numbers_by_page[i]:
+                try:
+                    views = await asyncio.to_thread(views_on_page, doc[i], runs)
+                except Exception:  # a page whose title bars can't be read names no views
+                    views = []
+                seen_numbers: set[str] = set()
+                for v in views:
+                    if v.number in seen_numbers:
+                        continue
+                    seen_numbers.add(v.number)
+                    view_details.append(Detail(sheet_number=numbers_by_page[i], number=v.number, title=v.title,
+                                               scale=v.scale, bbox=v.region, kind=v.kind))
             try:
                 if st is SheetType.SCHEDULE:
                     definitions += await asyncio.to_thread(
@@ -490,7 +504,16 @@ async def ingest_floorplan(
         doc_links = DocumentLinks(
             document_id, sheet_ids_by_number, definition_index,
             {code: spec.id for code, spec in spec_index.items()},
+            views=view_details,
         )
+        known_views = {(d.sheet_number, d.number): d for d in view_details}
+        if view_details:
+            await emit(
+                RunEvent(
+                    stage="ingest:spatial",
+                    message=f"Views: {len(view_details)} numbered view(s) found from their title bars",
+                )
+            )
         opening_marks = (
             frozenset(schedule_index) | definition_index.keys("door") | definition_index.keys("window")
         )
@@ -1015,7 +1038,8 @@ async def ingest_floorplan(
 
         # Now that every sheet exists, wire each grounded reference to its target
         # sheet (resolved by sheet_number within this document).
-        collected_details: list[Detail] = []
+        found_by_vision: list[Detail] = []
+        detail_links: list[DetailLink] = []
         if collected_references:
             await repo.save_references(document_id, collected_references)
             await emit(
@@ -1030,7 +1054,6 @@ async def ingest_floorplan(
             # in-region VLM reader — and scanned for the callouts it prints), then
             # each asset walks it, so a deep dimension (a tread two hops away, drawn
             # between stair lines) reaches the asset. Real-mode only (VLM).
-            detail_links: list[DetailLink] = []
             if not settings.planlint_offline_sample:
                 seeds = [
                     (
@@ -1043,9 +1066,10 @@ async def ingest_floorplan(
                     if sref.source_asset_id in asset_by_id
                 ]
                 chain = await resolve_reference_chain(
-                    doc, model, page_of_number, sheet_registry, seeds, _HARVEST_PARAMS
+                    doc, model, page_of_number, sheet_registry, seeds, _HARVEST_PARAMS, known=known_views
                 )
-                collected_details, detail_links = chain.details, chain.links
+                found_by_vision = [d for d in chain.details if (d.sheet_number, d.number) not in known_views]
+                detail_links = chain.links
                 for asset_id in set(chain.fills) | set(chain.evidence):
                     asset = asset_by_id.get(asset_id)
                     if asset is None:
@@ -1062,13 +1086,17 @@ async def ingest_floorplan(
                         asset.id, asset.measurements, asset.source, asset.confidence,
                         evidence=asset.evidence,
                     )
-            if collected_details:
-                await repo.save_details(document_id, collected_details, detail_links)
-                doc_links.add_details(collected_details)
+        # Every view becomes a node — the ones their title bars announced, and the ones
+        # only vision located — with each asset's hops into them.
+        all_details = view_details + found_by_vision
+        if all_details:
+            await repo.save_details(document_id, all_details, detail_links)
+            doc_links.add_details(found_by_vision)
+            if found_by_vision:
                 await emit(
                     RunEvent(
                         stage="ingest:spatial",
-                        message=f"Resolved {len(collected_details)} detail(s) across "
+                        message=f"Located {len(found_by_vision)} more view(s) by vision across "
                         "the reference chain",
                     )
                 )

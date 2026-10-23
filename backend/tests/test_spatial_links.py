@@ -124,3 +124,57 @@ async def test_ai_links_never_become_evidence(tmp_path, fake_repo, monkeypatch):
     door = next(a for a in fake_repo.assets.values() if a["type"] == "door")
     assert [(lk["target_id"], lk["rationale"]) for lk in ai] == [(door["id"], "glazing note beside D1")]
     assert {e["source"] for e in door["evidence"]} == {"label", "wall-gap"}
+
+
+def _titled_view(page, number, title, x, y, right):
+    """A view's title bar as drawing sets print it: number in a bubble, title, rule, scale."""
+    page.draw_circle((x + 4, y - 4), 10)
+    page.insert_text((x, y), number, fontsize=12.5)
+    page.insert_text((x + 22, y - 9), title, fontsize=12.5)
+    page.draw_line((x - 6, y - 6), (right, y - 6))
+    page.insert_text((x + 22, y + 6), 'SCALE: 1-1/2" =1\'-0"', fontsize=9)
+
+
+def _set_with_titled_details(tmp_path: Path) -> Path:
+    """A plan (A1.1) pointing at two titled views on a detail sheet (A5.1)."""
+    doc = pymupdf.open()
+    plan = doc.new_page(width=612, height=792)
+    plan.insert_text((200, 60), "FIRST FLOOR PLAN", fontsize=16)
+    plan.insert_text((520, 750), "A1.1", fontsize=14)
+    plan.insert_text((100, 300), "STAIR: SEE 2/A5.1", fontsize=8)
+    plan.insert_text((300, 300), "1", fontsize=8)  # a stacked bubble: 1 over A5.1
+    plan.insert_text((296, 310), "A5.1", fontsize=8)
+    details = doc.new_page(width=612, height=792)
+    details.insert_text((520, 750), "A5.1", fontsize=14)
+    for x0, y0, x1, y1 in ((20, 18, 590, 18), (20, 700, 590, 700), (20, 18, 20, 700), (590, 18, 590, 700)):
+        details.draw_line((x0, y0), (x1, y1))  # the drawing frame
+    details.insert_text((60, 200), "TYPICAL EXTERIOR WALL NOTE", fontsize=8)
+    _titled_view(details, "1", "TYPICAL EXTERIOR WALL", 40, 330, 280)
+    details.insert_text((340, 200), "2X12 STRINGER", fontsize=8)
+    details.insert_text((340, 240), "SEE 1/A5.1", fontsize=8)  # a view pointing at its neighbour
+    _titled_view(details, "2", "STAIR SECTION DETAIL", 320, 330, 580)
+    path = tmp_path / "titled.pdf"
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+async def test_every_titled_view_is_a_node_and_references_land_on_it(tmp_path, fake_repo, monkeypatch):
+    monkeypatch.setattr(spatial.settings, "planlint_offline_sample", True)
+    path = _set_with_titled_details(tmp_path)
+    await spatial.ingest_floorplan(path, _document(fake_repo, path), fake_repo, model=None)
+
+    views = {f"{d['number']}/{d['sheet_number']}": d for d in fake_repo.details}
+    assert {key: (d["title"], d["kind"]) for key, d in views.items()} == {
+        "1/A5.1": ("TYPICAL EXTERIOR WALL", "detail"), "2/A5.1": ("STAIR SECTION DETAIL", "section"),
+    }
+    plan_text = _text(fake_repo, _sheet(fake_repo, "A1.1"))
+    detail_text = _text(fake_repo, _sheet(fake_repo, "A5.1"))
+    one, two = views["1/A5.1"]["id"], views["2/A5.1"]["id"]
+    assert {
+        (plan_text["STAIR: SEE 2/A5.1"]["id"], two, "REFERS_TO"),
+        (plan_text["1/A5.1"]["id"], one, "REFERS_TO"),
+        (detail_text["2X12 STRINGER"]["id"], two, "WITHIN"),
+        (detail_text["TYPICAL EXTERIOR WALL NOTE"]["id"], one, "WITHIN"),
+        (detail_text["SEE 1/A5.1"]["id"], one, "REFERS_TO"),  # same sheet, still the view
+    } <= set(fake_repo.links)

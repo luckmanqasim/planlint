@@ -487,7 +487,7 @@ class GraphRepository:
             "MATCH (d)-[:HAS_SHEET]->(s:Sheet {sheet_number: dt.sheet_number}) "
             "MERGE (s)-[:HAS_DETAIL]->(n:Detail {document_id: $document_id, "
             "sheet_number: dt.sheet_number, number: dt.number}) "
-            "SET n.id = dt.id, n.title = dt.title, n.bbox = dt.bbox, n.kind = dt.kind, "
+            "SET n.id = dt.id, n.title = dt.title, n.scale = dt.scale, n.bbox = dt.bbox, n.kind = dt.kind, "
             "n.measurements = dt.measurements, n.notes = dt.notes, "
             "n.sheet_id = s.id, n.project_id = d.project_id",
             document_id=document_id,
@@ -497,6 +497,7 @@ class GraphRepository:
                     "sheet_number": dt.sheet_number,
                     "number": dt.number,
                     "title": dt.title,
+                    "scale": dt.scale,
                     "bbox": list(dt.bbox),
                     "kind": dt.kind,
                     "measurements": json.dumps(
@@ -634,7 +635,8 @@ class GraphRepository:
                 "SET a.text = r.text, a.bbox = r.bbox, a.role = r.role, "
                 "a.font_size = r.font_size, a.source = r.source, a.role_source = r.role_source, "
                 "a.confidence = r.confidence, a.key = r.key, a.value = r.value, a.unit = r.unit, "
-                "a.citations = r.citations, a.refs = r.refs, a.page_number = r.page_number, "
+                "a.citations = r.citations, a.refs = r.refs, a.callouts = r.callouts, "
+                "a.page_number = r.page_number, "
                 "a.sheet_id = s.id, a.document_id = d.id, a.project_id = s.project_id "
                 "WITH a, r WHERE r.embedding IS NOT NULL "
                 "CALL db.create.setNodeVectorProperty(a, 'embedding', r.embedding)",

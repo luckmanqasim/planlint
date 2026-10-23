@@ -78,12 +78,16 @@ async def resolve_reference_chain(
     seeds: list[tuple[PhysicalAsset, str, str, str]],  # (asset, sheet, detail_num, kind)
     harvest_params: dict[AssetType, set[Parameter]],
     *,
+    known: dict[_Key, Detail] | None = None,
     max_details: int = MAX_DETAILS,
     max_depth: int = MAX_DEPTH,
 ) -> ChainResult:
     """Resolve the document's detail graph from `seeds`, then derive each seeded
-    asset's reach, fills and evidence. Nothing is guessed — a value must survive
-    the region harvest's geometry check or `read_region`'s in-region text check."""
+    asset's reach, fills and evidence. Views already found from their title bars
+    (`known`, by (sheet, number)) are used as they are; only the rest are located by
+    vision. Nothing is guessed — a value must survive the region harvest's geometry
+    check or `read_region`'s in-region text check."""
+    known = known or {}
     result = ChainResult()
     sheet_cache: dict[str, tuple[list, list]] = {}  # sheet → (vlm details, labels)
 
@@ -113,22 +117,26 @@ async def resolve_reference_chain(
         if sheet not in page_of_number:
             dead.add(key)
             continue
-        vdetails, labels = await sheet_context(sheet)
-        located = next((c for c in vdetails if c.number.strip() == number), None)
-        if located is None:
-            dead.add(key)
-            continue
-        region = tuple(located.box)
-        nodes[key] = Detail(
-            sheet_number=sheet,
-            number=number,
-            title=located.title,
-            bbox=region,
-            kind=kind,
-            notes=region_notes(labels, region),
-            parent_sheet=parent[0] if parent else None,
-            parent_number=parent[1] if parent else None,
-        )
+        if key in known:  # its title bar already placed it — no vision call
+            nodes[key] = known[key]
+            region = nodes[key].bbox
+        else:
+            vdetails, labels = await sheet_context(sheet)
+            located = next((c for c in vdetails if c.number.strip() == number), None)
+            if located is None:
+                dead.add(key)
+                continue
+            region = tuple(located.box)
+            nodes[key] = Detail(
+                sheet_number=sheet,
+                number=number,
+                title=located.title,
+                bbox=region,
+                kind=kind,
+                notes=region_notes(labels, region),
+                parent_sheet=parent[0] if parent else None,
+                parent_number=parent[1] if parent else None,
+            )
         nested = await asyncio.to_thread(
             detect_text_references, doc[page_of_number[sheet]], registry, region
         )

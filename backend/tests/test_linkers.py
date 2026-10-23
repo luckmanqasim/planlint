@@ -76,6 +76,27 @@ def test_a_label_beside_two_same_labelled_openings_names_the_nearer():
     assert [(lk.target_id, lk.method) for lk in links] == [(near.id, M.PROXIMITY)]
 
 
+def _said(text, role, sheet, callouts, refs=(), key=None, box=(10, 10, 60, 20)):
+    return Annotation(sheet_id=sheet, page_number=0, text=text, bbox=box, role=role, key=key,
+                      callouts=list(callouts), refs=list(refs))
+
+
+def test_a_reference_lands_on_the_view_it_names():
+    sheets = {"A4.0": "sheet-40", "A3.1": "sheet-31", "A4.1": "sheet-41", "A1.2": "sheet-12"}
+    views = {"3/A4.0": "detail-3a40", "1/A3.1": "detail-1a31", "4/A4.1": "detail-4a41"}
+    note = _said("THICK WALL: SEE 3/A4.0", R.NOTE, "sheet-12", ["3/A4.0"], refs=["A4.0"])
+    bubble = _said("1/A3.1", R.CALLOUT, "sheet-12", ["1/A3.1"], key="1/A3.1")
+    same_sheet = _said("4/A4.1", R.CALLOUT, "sheet-41", ["4/A4.1"], key="4/A4.1")  # its own sheet's view
+    unknown_view = _said("SEE 9/A4.0", R.NOTE, "sheet-12", ["9/A4.0"], refs=["A4.0"])
+    links = link_references([note, bubble, same_sheet, unknown_view], [], sheets, views)
+    assert edges(links) == {
+        (note.id, "detail-3a40", K.REFERS_TO),  # the view, not also its sheet
+        (bubble.id, "detail-1a31", K.REFERS_TO),
+        (same_sheet.id, "detail-4a41", K.REFERS_TO),
+        (unknown_view.id, "sheet-40", K.REFERS_TO),  # no such view: the sheet it named
+    }
+
+
 def test_opening_tag_links_nearest_matching_opening_and_its_row():
     door = asset(T.DOOR, "", (300, 200, 310, 236))
     window = asset(T.WINDOW, "", (312, 200, 322, 236))  # nearer to the tag, wrong kind

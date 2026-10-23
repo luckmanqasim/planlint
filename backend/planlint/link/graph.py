@@ -32,6 +32,7 @@ from planlint.link.linkers import (
     link_references,
     link_tags,
     link_topology,
+    link_within,
 )
 from planlint.models import (
     Annotation,
@@ -103,13 +104,19 @@ class DocumentLinks:
         sheet_ids_by_number: Mapping[str, str],
         definitions: DefinitionIndex,
         spec_ids: Mapping[str, str],
+        views: Sequence[Detail] = (),
     ):
         self.document_id = document_id
         self.sheet_ids_by_number = dict(sheet_ids_by_number)
         self.definitions = definitions
         self.spec_ids = dict(spec_ids)
+        # every numbered view in the set, by the key a callout names it with ('3/A4.0')
+        self.views: dict[str, Detail] = {f"{v.number}/{v.sheet_number}": v for v in views}
         self.pages: list[PageArtifacts] = []
         self.links: list[Link] = []
+
+    def _views_on(self, sheet_id: str) -> list[Detail]:
+        return [v for v in self.views.values() if self.sheet_ids_by_number.get(v.sheet_number) == sheet_id]
 
     def add_page(self, page: PageArtifacts) -> None:
         """Run the page-local linkers. Tags, references and mentions link on any
@@ -118,7 +125,9 @@ class DocumentLinks:
         self.pages.append(page)
         anns, assets = page.annotations, page.assets
         self.links += link_tags(anns, assets, self.definitions, self.spec_ids)
-        self.links += link_references(anns, assets, self.sheet_ids_by_number)
+        self.links += link_references(anns, assets, self.sheet_ids_by_number,
+                                      {key: view.id for key, view in self.views.items()})
+        self.links += link_within(anns, self._views_on(page.sheet_id))
         self.links += link_mentions(anns, assets, self.definitions)
         if assets:
             self.links += link_identity(anns, assets)
@@ -168,9 +177,16 @@ class DocumentLinks:
         return out
 
     def add_details(self, details: Sequence[Detail]) -> None:
-        keys = {f"{d.number}/{d.sheet_number}": d.id for d in details}
+        """Views the resolver located by vision that no title bar announced: they join
+        the set's views and the references naming them land on them."""
+        found = {f"{d.number}/{d.sheet_number}": d for d in details}
+        new = {key: d for key, d in found.items() if key not in self.views}
+        self.views.update(new)
+        keys = {key: d.id for key, d in new.items()}
         for page in self.pages:
             self.links += link_details(page.annotations, keys)
+            self.links += link_within(page.annotations, [d for d in new.values()
+                                                         if self.sheet_ids_by_number.get(d.sheet_number) == page.sheet_id])
 
     def finish(self) -> None:
         """Document-wide linking once every page is in: general notes govern every
@@ -182,7 +198,10 @@ class DocumentLinks:
     async def ai_link(self, model) -> int:
         """AI proposals for each plan sheet's prose the rules left unlinked; role
         refinements are applied to the annotations. Returns links added."""
-        linked = {lk.source_id for lk in self.links if lk.source_label == "Annotation"}
+        # Text the rules already tied to an element or a schedule row; a link to a view or a
+        # sheet says where the text points, not which element it is about.
+        linked = {lk.source_id for lk in self.links
+                  if lk.source_label == "Annotation" and lk.target_label in ("PhysicalAsset", "Definition")}
         added = 0
         for page in self.pages:
             if not page.assets:

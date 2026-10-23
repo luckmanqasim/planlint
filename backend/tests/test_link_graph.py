@@ -130,3 +130,43 @@ async def test_ai_link_adds_grounded_links_applies_roles_and_never_touches_evide
     relabelled = next(a for a in graph.pages[0].annotations if a.id == "ann-odd")
     assert (relabelled.role, relabelled.role_source) == (R.TITLE_BLOCK, "ai")
     assert door.evidence == before
+
+
+THICK_WALL = Detail(id="detail-3a40", sheet_number="A4.0", number="3", title='"THICK" WALL @ TILE FLOOR',
+                    bbox=(48, 518, 296, 765), kind="detail")
+FOUNDATION = Detail(id="detail-4a40", sheet_number="A4.0", number="4", title="FOUNDATION DETAIL",
+                    bbox=(305, 20, 699, 766), kind="detail")
+SHEETS = {"A4.0": "sheet-40", "A1.3": "sheet-13"}
+
+
+def test_text_inside_a_view_belongs_to_it_and_references_land_on_the_view():
+    inside = ann('1/2" BEADBOARD', (200, 600, 260, 610), R.NOTE, sheet="sheet-40")
+    title = ann('"THICK" WALL @ TILE FLOOR', (86, 735, 263, 748), R.TITLE, sheet="sheet-40")
+    loose = ann("ISSUED FOR PERMIT", (1000, 780, 1050, 790), R.OTHER, sheet="sheet-40")  # in no view
+    note = Annotation(sheet_id="sheet-13", page_number=0, text="THICK WALL: SEE 3/A4.0", bbox=(723, 328, 834, 338),
+                      role=R.NOTE, refs=["A4.0"], callouts=["3/A4.0"])
+    graph = DocumentLinks("doc-1", SHEETS, DefinitionIndex([]), {}, views=[THICK_WALL, FOUNDATION])
+    graph.add_page(page([inside, title, loose], sheet="sheet-40"))
+    graph.add_page(page([note], sheet="sheet-13"))
+    graph.finish()
+    assert {(inside.id, THICK_WALL.id, K.WITHIN), (title.id, THICK_WALL.id, K.WITHIN),
+            (note.id, THICK_WALL.id, K.REFERS_TO)} <= edges(graph.links)
+    assert not any(lk.source_id == loose.id for lk in graph.links)
+    assert not any(lk.target_id == FOUNDATION.id for lk in graph.links)
+
+
+async def test_a_reference_note_with_no_element_yet_still_reaches_the_ai_linker():
+    bath = PhysicalAsset(id="asset-bath", type=T.ROOM, label="BATHROOM", bbox=(665, 208, 874, 299))
+    note = Annotation(id="ann-thick", sheet_id="sheet-13", page_number=0, text="THICK WALL: SEE 3/A4.0",
+                      bbox=(900, 400, 1000, 410), role=R.NOTE, refs=["A4.0"], callouts=["3/A4.0"])
+    offered = []
+
+    def model_fn(messages, info):
+        offered.append(str(messages[0].parts[-1].content))
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"links": []})])
+
+    graph = DocumentLinks("doc-1", SHEETS, DefinitionIndex([]), {}, views=[THICK_WALL])
+    graph.add_page(page([note], [bath], sheet="sheet-13"))
+    graph.finish()
+    await graph.ai_link(FunctionModel(model_fn))
+    assert offered and "ann-thick" in offered[0]  # a link to a view is not a link to its element
