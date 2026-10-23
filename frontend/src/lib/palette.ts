@@ -4,6 +4,9 @@
 
 import type { NodeLabel, NodeRef, SearchHit } from "./types";
 
+/** The longest query the API takes (it answers 422 beyond this). */
+export const MAX_QUERY_LENGTH = 500;
+
 const GROUPS: { label: NodeLabel; title: string }[] = [
   { label: "PhysicalAsset", title: "Elements" },
   { label: "Annotation", title: "Drawing text" },

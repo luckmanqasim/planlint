@@ -334,6 +334,15 @@ async def test_search_fuses_fulltext_and_vectors(repo, project_id):
     assert all(hit["id"] for hit in hybrid)
 
 
+async def test_a_very_long_search_still_answers(repo, project_id):
+    # one full-text clause per word used to exceed Lucene's clause limit and error
+    seeded = await seed_project(repo, project_id)
+    graph = await _seed_links(repo, seeded)
+    query = "tempered glazing " + " ".join(f"word{i}" for i in range(1500))
+    hits = await repo.search(project_id, query, None)
+    assert hits and hits[0]["id"] == graph["note"].id
+
+
 async def test_specs_are_definitions_and_all_index_specs_persist(repo, project_id):
     from planlint.models import Spec
 

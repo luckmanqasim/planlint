@@ -56,6 +56,26 @@ def test_identity_links_an_assets_own_label_beside_it():
     assert (link.source_id, link.target_id, link.kind) == (label.id, door.id, K.ANNOTATES)
 
 
+def test_a_label_names_its_own_room_not_a_same_named_neighbour():
+    # Two BEDROOMs share a wall; each label sits inside its own room, within reach of both.
+    west = asset(T.ROOM, "BEDROOM", (100, 100, 200, 200))
+    east = asset(T.ROOM, "BEDROOM", (200, 100, 300, 200))
+    west_label = ann("BEDROOM", (170, 145, 195, 155), R.ROOM_NAME)
+    east_label = ann("BEDROOM", (205, 145, 230, 155), R.ROOM_NAME)
+    links = link_identity([west_label, east_label], [west, east])
+    assert {(lk.source_id, lk.target_id) for lk in links} == {
+        (west_label.id, west.id), (east_label.id, east.id),
+    }
+
+
+def test_a_label_beside_two_same_labelled_openings_names_the_nearer():
+    near = asset(T.DOOR, "D1", (100, 100, 136, 104))
+    far = asset(T.DOOR, "D1", (150, 100, 186, 104))
+    label = ann("D1", (110, 108, 122, 116), R.OPENING_TAG, key="D1")
+    links = link_identity([label], [near, far])
+    assert [(lk.target_id, lk.method) for lk in links] == [(near.id, M.PROXIMITY)]
+
+
 def test_opening_tag_links_nearest_matching_opening_and_its_row():
     door = asset(T.DOOR, "", (300, 200, 310, 236))
     window = asset(T.WINDOW, "", (312, 200, 322, 236))  # nearer to the tag, wrong kind

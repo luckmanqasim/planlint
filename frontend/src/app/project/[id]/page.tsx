@@ -29,6 +29,7 @@ import { connectionsOnSheet } from "@/lib/connections";
 import { buildDeepLink, parseDeepLink } from "@/lib/deeplink";
 import { planJump } from "@/lib/navigate";
 import type { Connection, FocusTarget, TextLayer } from "@/lib/overlay";
+import { textTabView } from "@/lib/textTab";
 import { useVerificationRun } from "@/lib/useVerificationRun";
 import { verdictGlyph, worstBoxVerdict } from "@/lib/verdicts";
 import type {
@@ -82,6 +83,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
   // after a jump to another.
   const [textCache, setTextCache] = useState<Record<string, Annotation[]>>({});
   const [textError, setTextError] = useState<{ sheetId: string; message: string } | null>(null);
+  const [textRetry, setTextRetry] = useState(0);
   const [context, setContext] = useState<AssetContext | null>(null);
   const [contextError, setContextError] = useState<{ assetId: string; message: string } | null>(
     null,
@@ -167,18 +169,24 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
   const sheetId = sheet?.id ?? null;
   const sheetText = sheetId ? textCache[sheetId] : undefined;
 
-  // Fetch the current sheet's text layer once; a sheet switch aborts the fetch.
+  // Fetch the current sheet's text layer once; a sheet switch aborts the fetch. A
+  // failure stays until the text loads (a revisit or "Try again" fetches anew).
   useEffect(() => {
     if (!sheetId || sheetText) return;
     const controller = new AbortController();
     api
       .sheetAnnotations(sheetId, controller.signal)
-      .then((items) => setTextCache((prev) => ({ ...prev, [sheetId]: items })))
+      .then((items) => {
+        setTextCache((prev) => ({ ...prev, [sheetId]: items }));
+        setTextError((prev) => (prev && prev.sheetId === sheetId ? null : prev));
+      })
       .catch((e) => {
         if (!controller.signal.aborted) setTextError({ sheetId, message: String(e) });
       });
     return () => controller.abort();
-  }, [sheetId, sheetText]);
+  }, [sheetId, sheetText, textRetry]);
+
+  const textView = textTabView(sheetText, textError, sheetId);
 
   const selectedAssetId = selectedAsset?.id ?? null;
 
@@ -815,8 +823,11 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
               />
             ) : (
               <SheetTextIndex
-                annotations={sheetText ?? null}
-                error={textError && textError.sheetId === sheetId ? textError.message : null}
+                view={textView}
+                onRetry={() => {
+                  setTextError(null);
+                  setTextRetry((n) => n + 1);
+                }}
                 selectedAnnotationId={textSelection?.annotationId ?? null}
                 onSelect={(annotation) => {
                   selectText(annotation);

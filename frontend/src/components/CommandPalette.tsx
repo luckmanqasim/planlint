@@ -13,7 +13,7 @@ import AgentSteps from "@/components/AgentSteps";
 import { api } from "@/lib/api";
 import { isQuestion, runCredit } from "@/lib/agents";
 import { nodeKindLabel } from "@/lib/links";
-import { groupHits, stepIndex, withAnswerCites } from "@/lib/palette";
+import { MAX_QUERY_LENGTH, groupHits, stepIndex, withAnswerCites } from "@/lib/palette";
 import type { AskResult, NodeRef, SearchHit, Sheet } from "@/lib/types";
 
 const DEBOUNCE_MS = 180;
@@ -169,6 +169,7 @@ function Palette({ projectId, sheets, onClose, onNavigate }: Omit<Props, "open">
           aria-activedescendant={count > 0 ? `${listId}-${active}` : undefined}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
+          maxLength={MAX_QUERY_LENGTH}
           onKeyDown={onKeyDown}
           placeholder="Search the set, or ask it a question"
           className="w-full border-b border-edge bg-transparent py-3 pr-20 pl-4 text-sm text-ink placeholder:text-ink-dim/60 focus:outline-none"

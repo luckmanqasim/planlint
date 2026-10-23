@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from planlint.ingest.schedule import _normalize_mark as normalize_mark
-from planlint.ingest.sheet_type import SheetType
+from planlint.ingest.sheet_type import SheetType, reads_as_title
 from planlint.ingest.specs import normalize_code
 from planlint.ingest.vector_geometry import (
     parse_dimension_label,
@@ -60,6 +60,16 @@ _LEVEL = re.compile(
     re.IGNORECASE,
 )
 _FT_IN = re.compile(r"(\d+)\s*'\s*-?\s*(\d+(?:\.\d+)?)?")
+# A scale statement read whole: the word SCALE as a label (bare or with its value),
+# a graphic scale, or a not-to-scale mark. Prose that only mentions scaling ("DO NOT
+# SCALE DRAWINGS") is an instruction, not a scale.
+_SCALE_VALUE = (
+    r"(?:[\d\s/\"'′″=:.\-]+|N\.?\s?T\.?\s?S\.?|NOT TO SCALE|AS (?:NOTED|SHOWN|INDICATED)"
+    r"|NONE|VARIES|FULL(?: SIZE)?)"
+)
+_SCALE_STATEMENT = re.compile(
+    rf"^(?:(?:GRAPHIC|BAR) )?SCALE(?:\s*:?\s*{_SCALE_VALUE})?:?$|^(?:N\.?\s?T\.?\s?S\.?|NOT TO SCALE)$"
+)
 _NUMBERED = re.compile(r"^\d{1,2}[.)]?\s+\S")
 _ROOM_NAME = re.compile(r"^[A-Z][A-Z.&'/\- ]{1,40}$")
 # Words that make a line read as an instruction or sentence rather than a label.
@@ -83,7 +93,8 @@ class RoleContext:
     """What the classifier knows about the page beyond its text: its size and type,
     its own sheet number and titles, the drawing set's registry, the keys parsed from
     the set's schedules/specs/keynote legends, the spaces drawn on it, and which runs
-    the grid detector found to be grid bubbles."""
+    the grid detector found to be grid bubbles and which bare figures sit on their
+    dimension lines."""
 
     page_width: float
     page_height: float
@@ -96,6 +107,8 @@ class RoleContext:
     keynote_keys: frozenset[str] = frozenset()
     spaces: tuple[BBox, ...] = ()
     grid_runs: Mapping[int, str] = field(default_factory=dict)  # run index → grid key
+    # run index → inches: bare metric figures bound to their dimension line
+    dimension_runs: Mapping[int, float] = field(default_factory=dict)
     conventions: Conventions | None = None  # this set's learned tag formats and headings
 
 
@@ -311,13 +324,15 @@ def _classify(
 
     if ctx.sheet_number and compact == ctx.sheet_number.upper() and _in_title_block(run.bbox, ctx):
         return R.SHEET_NUMBER, compact, None, None
-    if "SCALE" in upper or ("=" in text and parse_scale(text) is not None):
+    if _is_scale(text):
         return R.SCALE, None, None, None
     callout = _INLINE_CALLOUT.match(compact)
     if callout:
         return R.CALLOUT, f"{callout.group(1)}/{callout.group(2)}", None, None
     if index in ctx.grid_runs:
         return R.GRID_LABEL, ctx.grid_runs[index], None, None
+    if index in ctx.dimension_runs:  # '3600' on its dimension line, not a room number
+        return R.DIMENSION, None, ctx.dimension_runs[index], "in"
     if ctx.sheet_type is SheetType.SCHEDULE:
         return (R.TITLE if norm_text(text) in ctx.titles else R.SCHEDULE), None, None, None
 
@@ -342,6 +357,8 @@ def _classify(
     if _KEYNOTE.match(compact) and compact in ctx.keynote_keys:
         return R.KEYNOTE_TAG, compact, None, None
 
+    if norm_text(text) in ctx.titles:  # the sheet's own drawing title, whatever it names
+        return R.TITLE, None, None, None
     if len(text) <= 14 and (inches := parse_dimension_label(text)) is not None:
         return R.DIMENSION, None, float(inches), "in"
     area = AREA_ANNOT.search(text) if len(text) <= 24 else None
@@ -352,11 +369,14 @@ def _classify(
         return R.SLOPE, None, grade, "ratio"
     if _LEVEL.search(text) and any(c.isdigit() for c in text):
         ft_in = _FT_IN.search(text)
-        value = (int(ft_in.group(1)) * 12 + float(ft_in.group(2) or 0)) if ft_in else None
-        return R.LEVEL, None, value, "in" if value is not None else None
+        if ft_in is not None:
+            return R.LEVEL, None, int(ft_in.group(1)) * 12 + float(ft_in.group(2) or 0), "in"
+        if _is_prose(text):
+            return R.NOTE, None, None, None
+        if reads_as_title(text):  # 'LEVEL 2 FLOOR PLAN' names a drawing, not a datum
+            return R.TITLE, None, None, None
+        return R.LEVEL, None, None, None
 
-    if norm_text(text) in ctx.titles:
-        return R.TITLE, None, None, None
     if parse_citations(text) and len(text) <= 40 and len(text.split()) <= 6:
         return R.CODE_CITATION, None, None, None
     if _is_prose(text):
@@ -366,6 +386,13 @@ def _classify(
     if _in_title_block(run.bbox, ctx):
         return R.TITLE_BLOCK, None, None, None
     return R.OTHER, None, None, None
+
+
+def _is_scale(text: str) -> bool:
+    upper = text.upper()
+    if parse_scale(text) is not None and ("SCALE" in upper or "=" in text):
+        return True
+    return bool(_SCALE_STATEMENT.match(norm_text(text)))
 
 
 def _is_prose(text: str) -> bool:

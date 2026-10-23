@@ -42,6 +42,7 @@ SPACE_TYPES = frozenset({AssetType.ROOM, AssetType.CORRIDOR})
 TAG_RADIUS_PT = 24.0  # an opening tag sits on or beside its opening (as spatial._resolve_callout)
 MARKER_RADIUS_PT = 40.0  # keynote / callout / spec markers (as references._REF_RADIUS_PT)
 IDENTITY_RADIUS_PT = 40.0  # an element's own label beside it
+_TIE_PT = 0.5  # equally near, to drawing precision
 TOPOLOGY_GAP_PT = 10.0  # a door box spans its wall, touching the rooms either side
 LEADER_PAD_PT = 3.0  # a leader starts at the text box
 LEADER_TARGET_PAD_PT = 6.0  # and ends on (or at the edge of) its element
@@ -141,13 +142,22 @@ def link_identity(annotations: Sequence[Annotation], assets: Sequence[PhysicalAs
     links: list[Link] = []
     for ann in annotations:
         text = _norm(ann.text)
-        for distance, asset in nearby.near(ann.bbox, IDENTITY_RADIUS_PT):
-            if asset.id in labelled and _norm(asset.label) == text:
-                inside = _contains(asset.bbox, _centre(ann.bbox))
-                links.append(
-                    link(ann, asset, K.ANNOTATES, M.CONTAINMENT if inside else M.PROXIMITY,
-                         "its own label")
-                )
+        named = [
+            (distance, asset)
+            for distance, asset in nearby.near(ann.bbox, IDENTITY_RADIUS_PT)
+            if asset.id in labelled and _norm(asset.label) == text
+        ]
+        # A label printed inside an element names that element — never a same-named
+        # neighbour across the wall; a label beside its element names the nearest one.
+        holding = [asset for _d, asset in named if _contains(asset.bbox, _centre(ann.bbox))]
+        if holding:
+            links += [link(ann, asset, K.ANNOTATES, M.CONTAINMENT, "its own label") for asset in holding]
+        elif named:
+            nearest = named[0][0]
+            links += [
+                link(ann, asset, K.ANNOTATES, M.PROXIMITY, "its own label")
+                for distance, asset in named if distance <= nearest + _TIE_PT
+            ]
         if ann.role in _CONTAINED_ROLES:
             space = index.containing_space(ann.bbox)
             if space is not None:

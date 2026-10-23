@@ -258,7 +258,7 @@ data dir.
 | `GET /sheets/{id}/annotations` | the sheet's text layer, each annotation with its links in and out |
 | `GET /assets/{id}/context` | an asset's evidence (resolved to source nodes), links, detail chain, sheet references, cited clauses, and the parameters whose strong sources disagree |
 | `GET /annotations/{id}` | one annotation with its resolved links |
-| `GET /projects/{id}/search?q=&limit=` | hybrid keyword + semantic search over assets, text, definitions, sheets and clauses |
+| `GET /projects/{id}/search?q=&limit=` | hybrid keyword + semantic search over assets, text, definitions, sheets and clauses (`q` ≤ 500 characters; the full-text side reads its first 32 distinct words) |
 | `POST /assets/{id}/explain?refresh=` | why an asset got its verdicts, every point cited (node refs); cached per verification run |
 | `POST /projects/{id}/ask` | a question about the set (≤ 500 chars), answered with citations |
 | `GET /agent-runs/{id}` | one agent run's trajectory: steps, model, usage |
@@ -413,7 +413,9 @@ Pure math over PyMuPDF primitives — no LLM. The deterministic backbone:
   from the paired wall faces, and a box that landed beside the opening is
   repositioned onto a single unambiguous nearby gap.
 - `measure_asset` — a nearby dimension label, else the longest interior segment ×
-  scale (openings only). `parse_slope_label` — ramp grade.
+  scale (openings only). `parse_slope_label` — ramp grade. `find_scale_text` — the
+  sheet's scale: the first line that names SCALE *and* parses as one, so a "DO NOT
+  SCALE DRAWINGS" note never hides it.
 
 ### `ingest/dimensions.py`
 The **dimension grid**. `build_dimension_grid` binds each dimension text to the
@@ -421,7 +423,10 @@ axis-aligned dimension line it sits on, and keeps it **only when `value ≈ span
 scale`** — the geometry-grounds-the-number seam. `measure_span` then attributes a
 dimension to the asset whose extent its span brackets (a room's outside dimension
 line lands on the room). Axis-aligned single-span only; chained sums are the
-deferred follow-up.
+deferred follow-up. `bind_metric_dimensions` binds bare millimetre figures ("3600" —
+metric drafting prints no unit) the same way, the line also running past the figure,
+so the text layer reads them as dimensions rather than room numbers; measurement
+itself still keys off unit-bearing text.
 
 ### `ingest/schedule.py`
 `parse_schedule_index(page)` builds a **mark→`OpeningSpec`** index from a schedule
@@ -526,7 +531,11 @@ Per page, during spatial ingestion (`DocumentLinks.add_page` receives a
 2. **Roles** (`roles.build_annotations`) — what each line is, from the sheet type,
    font tier, the schedule/spec/keynote vocabularies, the grid and the spaces it
    sits in. Values are parsed only from the text itself (`key`, `value`, `unit`,
-   `citations`, `refs`); a role the rules can't decide stays `other`.
+   `citations`, `refs`); a role the rules can't decide stays `other`. The sheet's own
+   titles are titles before any measure rule ("LEVEL 2 FLOOR PLAN" names a drawing,
+   not a datum); `scale` needs a scale statement (a ratio, SCALE with its value, a
+   graphic scale, NTS), so "DO NOT SCALE DRAWINGS" is a note; a bare figure bound to
+   its dimension line is a dimension before the room-number rule can claim it.
 3. **Grid** (`grid.detect_grid`) — grid bubbles and their lines; each asset gets a
    `grid_ref` (`B-C/1-2`).
 4. **Definitions** (`definitions.parse_schedule_definitions`,
@@ -534,7 +543,8 @@ Per page, during spatial ingestion (`DocumentLinks.add_page` receives a
    bounded by neighbouring titles), keynotes and numbered general notes with their
    scope (`note_scope`: "ALL DOORS" → doors).
 5. **Linkers** (`link/linkers.py`, run by `add_page`) — containment and proximity
-   (`link_identity`), tag keys (`link_tags`), drawn leaders traced to the element
+   (`link_identity`: a label printed inside its element names only that element,
+   never a same-named neighbour; one beside it names the nearest), tag keys (`link_tags`), drawn leaders traced to the element
    they touch (`leader_tips`, `link_leaders`), callouts and sheet mentions against
    the sheet registry (`link_references`, `link_mentions`), plan topology — which
    spaces an opening joins and which space holds an element (`link_topology`).
@@ -808,7 +818,8 @@ takes a clear width from the longest-segment heuristic (that's opening-only).
 The precedence picks one value, but the values it passed over are evidence too.
 `link/evidence.py` records **every candidate** for every parameter
 (`MeasurementEvidence`: value, source, confidence, grounded, the node it came from)
-and marks the chosen one. The checker then refuses a clean verdict when the drawing
+and marks the chosen one (matched within the step its value was rounded to, so a
+rival 1:10 slope never passes for the chosen 1:12). The checker then refuses a clean verdict when the drawing
 disagrees with itself: if any **grounded** rival with confidence **≥ 0.85**
 (`CROSS_CHECK_MIN_CONFIDENCE`) would flip the verdict, the result is `NEEDS_REVIEW`
 ("Sources disagree on clear width: schedule 36 in (complies) vs label 30 in
@@ -858,7 +869,9 @@ reconciled on failure; effect cleanup mandatory.
   `LinkRow.tsx` renders one link (and grouped lists of them).
 - `AnnotationInspector.tsx` — the selected text: its role, what it reads as, how it
   was read, and everything it links to; cited clauses no codebook answers are listed.
-- `SheetTextIndex.tsx` — the Text tab: the sheet's text grouped by role, filterable.
+- `SheetTextIndex.tsx` — the Text tab: the sheet's text grouped by role, filterable,
+  windowed (`@tanstack/react-virtual`: only the rows in view render); a line selected
+  elsewhere scrolls into view, and a failed load offers "Try again" (`lib/textTab.ts`).
 - `CommandPalette.tsx` — Ctrl/Cmd+K search over the whole set (debounced, abortable,
   grouped, keyboard-driven); Enter jumps. Input that reads as a question (or Tab)
   switches to Ask: the ask agent's answer above the results, its citations first.

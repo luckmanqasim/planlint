@@ -70,6 +70,12 @@ def _looks_like_title(text: str) -> bool:
         return False
     return not _PROSE.search(text.upper())
 
+
+def reads_as_title(text: str) -> bool:
+    """A line that reads as a drawing title: a short noun phrase naming a kind of
+    drawing ('LEVEL 2 FLOOR PLAN', 'DOOR SCHEDULE')."""
+    return _looks_like_title(text) and bool(_TITLE_KEYWORD.search(text.upper()))
+
 # Unambiguous markers of a non-drawing sheet (cover, index, project info). Kept
 # tight on purpose: a real floor plan can carry a "GENERAL NOTES" corner, so
 # that phrase is deliberately excluded to avoid skipping a plan.
@@ -97,7 +103,7 @@ def title_lines(page) -> list[str]:
         for line in block.get("lines", []):
             spans = line["spans"]
             text = "".join(s["text"] for s in spans).strip()
-            if _looks_like_title(text) and _TITLE_KEYWORD.search(text.upper()):
+            if reads_as_title(text):
                 candidates.append((max(s["size"] for s in spans), text))
     if not candidates:
         return []
@@ -113,7 +119,7 @@ def title_lines_from_ocr(lines: list[tuple[float, str]]) -> list[str]:
     candidates = [
         (h, t.strip())
         for h, t in lines
-        if _looks_like_title(t) and _TITLE_KEYWORD.search(t.upper())
+        if reads_as_title(t)
     ]
     if not candidates:
         return []
