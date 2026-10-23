@@ -16,3 +16,8 @@ def test_a_long_query_keeps_a_bounded_number_of_distinct_words():
     query = _lucene("Door door DOOR " + " ".join(f"word{i % 400}" for i in range(5000)))
     assert query.count("*") == MAX_SEARCH_TERMS
     assert query.casefold().count("door*") == 1  # repeats count once, whatever their case
+
+
+def test_the_phrase_keeps_the_words_as_typed():
+    # repeated words count once as terms, but the boosted phrase is what was typed
+    assert _lucene("door to door") == '"door to door"^3 door* to*'

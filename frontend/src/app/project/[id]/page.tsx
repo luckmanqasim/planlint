@@ -170,16 +170,15 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
   const sheetText = sheetId ? textCache[sheetId] : undefined;
 
   // Fetch the current sheet's text layer once; a sheet switch aborts the fetch. A
-  // failure stays until the text loads (a revisit or "Try again" fetches anew).
+  // failure shows until the sheet's next attempt starts (a revisit or "Try again"),
+  // which reads as loading, never as the old error.
   useEffect(() => {
     if (!sheetId || sheetText) return;
+    setTextError((prev) => (prev && prev.sheetId === sheetId ? null : prev));
     const controller = new AbortController();
     api
       .sheetAnnotations(sheetId, controller.signal)
-      .then((items) => {
-        setTextCache((prev) => ({ ...prev, [sheetId]: items }));
-        setTextError((prev) => (prev && prev.sheetId === sheetId ? null : prev));
-      })
+      .then((items) => setTextCache((prev) => ({ ...prev, [sheetId]: items })))
       .catch((e) => {
         if (!controller.signal.aborted) setTextError({ sheetId, message: String(e) });
       });
