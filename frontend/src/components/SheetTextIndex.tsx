@@ -9,11 +9,12 @@ import { useState } from "react";
 
 import { groupTextByRole } from "@/lib/connections";
 import { familyTextClass, roleFamily } from "@/lib/links";
+import type { TextTabView } from "@/lib/textTab";
 import type { Annotation } from "@/lib/types";
 
 interface Props {
-  annotations: Annotation[] | null; // null while the sheet's text is loading
-  error: string | null;
+  view: TextTabView;
+  onRetry: () => void;
   selectedAnnotationId: string | null;
   onSelect: (annotation: Annotation) => void;
   /** Re-read this sheet's drawing (re-ingest + verify); absent while running. */
@@ -21,20 +22,31 @@ interface Props {
 }
 
 export default function SheetTextIndex({
-  annotations,
-  error,
+  view,
+  onRetry,
   selectedAnnotationId,
   onSelect,
   onReread,
 }: Props) {
   const [query, setQuery] = useState("");
 
-  if (error) {
-    return <p className="px-4 py-6 text-xs text-fail">Couldn&apos;t load this sheet&apos;s text: {error}</p>;
+  if (view.kind === "error") {
+    return (
+      <div className="px-4 py-6 text-xs">
+        <p className="text-fail">Couldn&apos;t load this sheet&apos;s text: {view.message}</p>
+        <button
+          onClick={onRetry}
+          className="mt-3 rounded-lg border border-edge bg-surface-2 px-3 py-1.5 text-ink hover:bg-edge focus:outline-2 focus:outline-accent"
+        >
+          Try again
+        </button>
+      </div>
+    );
   }
-  if (!annotations) {
+  if (view.kind === "loading") {
     return <p className="px-4 py-6 text-xs text-ink-dim">Reading the sheet&apos;s text…</p>;
   }
+  const { annotations } = view;
   if (annotations.length === 0) {
     return (
       <div className="px-4 py-6 text-xs text-ink-dim">
