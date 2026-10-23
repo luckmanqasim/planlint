@@ -121,15 +121,21 @@ MAX_SEARCH_TERMS = 32
 
 def _lucene(query: str) -> str:
     """A safe full-text query: each word escaped, plain words prefix-matched, plus
-    the whole phrase boosted so an exact phrase ranks first — the first
-    MAX_SEARCH_TERMS distinct words, however long the input."""
-    words = list({w.casefold(): w for w in reversed(query.split())}.values())[::-1][:MAX_SEARCH_TERMS]
+    the phrase as typed boosted so an exact phrase ranks first — bounded however long
+    the input (the first MAX_SEARCH_TERMS distinct words, and as many typed words)."""
+    typed = query.split()
+    words: dict[str, str] = {}  # distinct words, first spelling and order kept
+    for word in typed:
+        if len(words) == MAX_SEARCH_TERMS:
+            break
+        words.setdefault(word.casefold(), word)
     parts = []
-    for word in words:
+    for word in words.values():
         escaped = _LUCENE_SPECIAL.sub(r"\\\1", word)
         parts.append(f"{escaped}*" if word.isalnum() else escaped)
-    if len(words) > 1:
-        parts.insert(0, f'"{_LUCENE_SPECIAL.sub(r"\\\1", " ".join(words))}"^3')
+    phrase = typed[:MAX_SEARCH_TERMS]
+    if len(phrase) > 1:
+        parts.insert(0, f'"{_LUCENE_SPECIAL.sub(r"\\\1", " ".join(phrase))}"^3')
     return " ".join(parts)
 
 
